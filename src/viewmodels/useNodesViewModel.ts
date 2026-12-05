@@ -1,5 +1,13 @@
 import { useCallback, useMemo, useState } from 'react';
-import { getEffectiveHops } from '../models/formatters';
+import {
+  buildNodeGroups,
+  type NodeSortMode,
+} from '../models/nodeGroups';
+import {
+  collectNodeUsages,
+  findAffectedPorts,
+  formatAffectedPort,
+} from '../models/nodeUsage';
 import type {
   AppConfig,
   AppSnapshot,
@@ -9,7 +17,7 @@ import type {
 } from '../models/types';
 import { extractErrorMessage, tauriBridge } from '../services/tauriBridge';
 
-export type NodeSortMode = 'default' | 'latency';
+export type { NodeSortMode } from '../models/nodeGroups';
 
 interface UseNodesViewModelParams {
   config: AppConfig;
@@ -24,8 +32,17 @@ interface UseNodesViewModelParams {
   pushToast: PushToast;
 }
 
+/** 待确认删除的单个节点 */
+export interface PendingNodeDelete {
+  node: ProxyNode;
+  /** 受影响端口的展示文本（「8888 · 备注」） */
+  affectedPorts: string[];
+  /** 是所属来源的最后一个节点时为来源名（删除后来源会被后端一并移除），否则为 null */
+  emptiesSource: string | null;
+}
+
 /**
- * 节点列表视图 ViewModel：负责搜索筛选、协议过滤、延迟排序与并发测速
+ * 节点页 ViewModel：负责按来源分组、搜索、延迟排序、分组折叠、并发测速与删除单个节点
  */
 export function useNodesViewModel({
   config,
@@ -33,79 +50,41 @@ export function useNodesViewModel({
   updateNodesInConfig,
   updateSingleNodeInConfig,
   requestBindPortForNode,
+  applySnapshot,
   openImport,
   pushToast,
 }: UseNodesViewModelParams) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [protocolFilter, setProtocolFilter] = useState<string>('all');
   const [sortMode, setSortMode] = useState<NodeSortMode>('default');
+  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [testingAll, setTestingAll] = useState(false);
   const [testingNames, setTestingNames] = useState<Record<string, boolean>>({});
+  const [pendingDelete, setPendingDelete] = useState<PendingNodeDelete | null>(null);
+  const [deletingNode, setDeletingNode] = useState(false);
 
-  /** 每个节点当前已被哪些本地端口绑定（包含单跳及链式代理任一跳） */
-  const boundPortsByNode = useMemo(() => {
-    const map = new Map<string, number[]>();
-    for (const p of config.ports) {
-      const hops = getEffectiveHops(p);
-      for (const hop of hops) {
-        if (hop.mode === 'fixed' && hop.nodeName) {
-          const list = map.get(hop.nodeName) ?? [];
-          if (!list.includes(p.port)) {
-            list.push(p.port);
-            map.set(hop.nodeName, list);
-          }
-        }
-      }
-    }
-    return map;
-  }, [config.ports]);
+  /** 每个节点被哪些端口的哪一跳使用（如 :8888 前置） */
+  const usagesByNode = useMemo(() => collectNodeUsages(config.ports), [config.ports]);
 
-  /** 所属订阅名称映射 */
-  const subscriptionNameMap = useMemo(() => {
-    return new Map(config.subscriptions.map((s) => [s.id, s.name]));
-  }, [config.subscriptions]);
+  /** 按来源分组、经搜索与排序后的节点 */
+  const groups = useMemo(
+    () => buildNodeGroups(config.subscriptions, config.nodes, searchQuery, sortMode),
+    [config.subscriptions, config.nodes, searchQuery, sortMode],
+  );
 
-  /** 当前存在的全部协议类型列表 */
-  const availableProtocols = useMemo(() => {
-    const set = new Set<string>();
-    for (const n of config.nodes) {
-      if (n.protocol) set.add(n.protocol.toUpperCase());
-    }
-    return Array.from(set).sort();
-  }, [config.nodes]);
+  /** 搜索命中的节点总数 */
+  const matchedCount = useMemo(
+    () => groups.reduce((acc, g) => acc + g.nodes.length, 0),
+    [groups],
+  );
 
-  /** 经过搜索、协议筛选和排序后的节点列表 */
-  const filteredNodes = useMemo(() => {
-    const keyword = searchQuery.trim().toLowerCase();
-    const list = config.nodes.filter((n) => {
-      if (
-        protocolFilter !== 'all' &&
-        n.protocol.toUpperCase() !== protocolFilter
-      ) {
-        return false;
-      }
-      if (!keyword) return true;
-      return (
-        n.name.toLowerCase().includes(keyword) ||
-        n.server.toLowerCase().includes(keyword) ||
-        n.protocol.toLowerCase().includes(keyword)
-      );
-    });
-
-    if (sortMode === 'latency') {
-      return [...list].sort((a, b) => {
-        const aVal = a.delayStatus === 'ok' && a.delayMs ? a.delayMs : 999_999;
-        const bVal = b.delayStatus === 'ok' && b.delayMs ? b.delayMs : 999_999;
-        return aVal - bVal;
-      });
-    }
-    return list;
-  }, [config.nodes, searchQuery, protocolFilter, sortMode]);
+  const toggleGroup = useCallback((groupId: string) => {
+    setCollapsedIds((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
+  }, []);
 
   const testSingleNode = useCallback(
     async (nodeName: string) => {
       if (kernel.state !== 'running') {
-        pushToast('warn', '请先启动 mihomo 内核后再进行测速');
+        pushToast('warn', '内核未运行，先在右上角启动内核再测速');
         return;
       }
       setTestingNames((prev) => ({ ...prev, [nodeName]: true }));
@@ -127,7 +106,7 @@ export function useNodesViewModel({
       return;
     }
     if (kernel.state !== 'running') {
-      pushToast('warn', '请先启动 mihomo 内核后再进行批量测速');
+      pushToast('warn', '内核未运行，先在右上角启动内核再测速');
       return;
     }
     setTestingAll(true);
@@ -143,23 +122,71 @@ export function useNodesViewModel({
     }
   }, [config.nodes.length, kernel.state, pushToast, updateNodesInConfig]);
 
+  /** 点击节点行的删除按钮：先弹确认框说明影响 */
+  const requestDeleteNode = useCallback(
+    (node: ProxyNode) => {
+      const affected = findAffectedPorts(config.ports, [node.name]);
+      const siblings = config.nodes.filter(
+        (n) => n.subscriptionId === node.subscriptionId,
+      ).length;
+      const source = config.subscriptions.find((s) => s.id === node.subscriptionId);
+      setPendingDelete({
+        node,
+        affectedPorts: affected.map(formatAffectedPort),
+        emptiesSource: siblings <= 1 && source ? source.name : null,
+      });
+    },
+    [config.ports, config.nodes, config.subscriptions],
+  );
+
+  const cancelDeleteNode = useCallback(() => {
+    if (deletingNode) return;
+    setPendingDelete(null);
+  }, [deletingNode]);
+
+  const confirmDeleteNode = useCallback(async () => {
+    if (!pendingDelete) return;
+    const { node, affectedPorts } = pendingDelete;
+    setDeletingNode(true);
+    try {
+      const snapshot = await tauriBridge.deleteNode(node.name);
+      applySnapshot(snapshot);
+      setPendingDelete(null);
+      pushToast(
+        'info',
+        affectedPorts.length > 0
+          ? `已删除节点「${node.name}」，${affectedPorts.length} 个端口待重选节点`
+          : `已删除节点「${node.name}」`,
+      );
+    } catch (err) {
+      pushToast('error', `删除节点失败：${extractErrorMessage(err)}`);
+    } finally {
+      setDeletingNode(false);
+    }
+  }, [pendingDelete, applySnapshot, pushToast]);
+
   return {
     openImport,
     totalCount: config.nodes.length,
-    filteredNodes,
-    availableProtocols,
-    boundPortsByNode,
-    subscriptionNameMap,
+    sourceCount: config.subscriptions.length,
+    groups,
+    matchedCount,
+    usagesByNode,
     searchQuery,
     setSearchQuery,
-    protocolFilter,
-    setProtocolFilter,
     sortMode,
     setSortMode,
+    collapsedIds,
+    toggleGroup,
     testingAll,
     testingNames,
     testSingleNode,
     testAllNodes,
     bindPortForNode: requestBindPortForNode,
+    pendingDelete,
+    deletingNode,
+    requestDeleteNode,
+    cancelDeleteNode,
+    confirmDeleteNode,
   };
 }

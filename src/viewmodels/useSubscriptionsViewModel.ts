@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import { aggregateSubscriptionSummary } from '../models/formatters';
+import { findAffectedPorts, formatAffectedPort } from '../models/nodeUsage';
 import type { AppConfig, AppSnapshot, Subscription, ToastItem } from '../models/types';
 import {
   copyToClipboard,
@@ -13,25 +14,28 @@ interface UseSubscriptionsViewModelParams {
   pushToast: (kind: ToastItem['kind'], message: string) => void;
 }
 
+/** 待确认删除的来源 */
+export interface PendingSourceRemoval {
+  subscription: Subscription;
+  /** 该来源当前实际拥有的节点数 */
+  nodeCount: number;
+  /** 受影响端口的展示文本（「8888 · 备注」） */
+  affectedPorts: string[];
+}
+
 /**
- * 订阅管理视图 ViewModel：负责机场订阅拉取、刷新、手动节点导入及剩余流量汇总
+ * 节点来源（远程订阅 / 粘贴导入的节点组）ViewModel：负责订阅刷新、复制链接、
+ * 带影响说明的来源删除，以及侧边栏的剩余流量汇总。新增来源统一走「导入节点」弹窗。
  */
 export function useSubscriptionsViewModel({
   config,
   applySnapshot,
   pushToast,
 }: UseSubscriptionsViewModelParams) {
-  const [urlInput, setUrlInput] = useState('');
-  const [nameInput, setNameInput] = useState('');
-  const [adding, setAdding] = useState(false);
-
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({});
-  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
-
-  const [manualModalOpen, setManualModalOpen] = useState(false);
-  const [manualName, setManualName] = useState('');
-  const [manualContent, setManualContent] = useState('');
-  const [importingManual, setImportingManual] = useState(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const [pendingRemoval, setPendingRemoval] = useState<PendingSourceRemoval | null>(null);
+  const [removing, setRemoving] = useState(false);
 
   /** 侧边栏左下角展示的汇总流量与到期时间 */
   const sidebarSummary = useMemo(
@@ -39,28 +43,11 @@ export function useSubscriptionsViewModel({
     [config.subscriptions],
   );
 
-  const submitSubscription = useCallback(async () => {
-    const trimmedUrl = urlInput.trim();
-    if (!trimmedUrl) {
-      pushToast('warn', '请先粘贴机场订阅链接');
-      return;
-    }
-    setAdding(true);
-    try {
-      const snapshot = await tauriBridge.addSubscription(
-        nameInput.trim() || null,
-        trimmedUrl,
-      );
-      applySnapshot(snapshot);
-      setUrlInput('');
-      setNameInput('');
-      pushToast('success', '订阅导入成功，已拉取节点列表');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setAdding(false);
-    }
-  }, [urlInput, nameInput, applySnapshot, pushToast]);
+  /** 是否存在可刷新的远程订阅 */
+  const hasRemote = useMemo(
+    () => config.subscriptions.some((s) => Boolean(s.url)),
+    [config.subscriptions],
+  );
 
   const refreshOne = useCallback(
     async (sub: Subscription) => {
@@ -71,7 +58,7 @@ export function useSubscriptionsViewModel({
         applySnapshot(snapshot);
         pushToast('success', `订阅「${sub.name}」已更新`);
       } catch (err) {
-        pushToast('error', `刷新失败：${extractErrorMessage(err)}`);
+        pushToast('error', `「${sub.name}」更新失败：${extractErrorMessage(err)}`);
       } finally {
         setRefreshingIds((prev) => ({ ...prev, [sub.id]: false }));
       }
@@ -85,50 +72,58 @@ export function useSubscriptionsViewModel({
       pushToast('info', '暂无可刷新的远程订阅');
       return;
     }
-    for (const sub of remoteSubs) {
-      await refreshOne(sub);
+    setRefreshingAll(true);
+    try {
+      for (const sub of remoteSubs) {
+        await refreshOne(sub);
+      }
+    } finally {
+      setRefreshingAll(false);
     }
   }, [config.subscriptions, pushToast, refreshOne]);
 
-  const removeSubscription = useCallback(
-    async (sub: Subscription) => {
-      setDeletingIds((prev) => ({ ...prev, [sub.id]: true }));
-      try {
-        const snapshot = await tauriBridge.deleteSubscription(sub.id);
-        applySnapshot(snapshot);
-        pushToast('info', `已删除订阅「${sub.name}」`);
-      } catch (err) {
-        pushToast('error', extractErrorMessage(err));
-      } finally {
-        setDeletingIds((prev) => ({ ...prev, [sub.id]: false }));
-      }
+  /** 点击来源的删除按钮：先计算影响并弹确认框 */
+  const requestRemoveSubscription = useCallback(
+    (sub: Subscription) => {
+      const names = config.nodes
+        .filter((n) => n.subscriptionId === sub.id)
+        .map((n) => n.name);
+      const affected = findAffectedPorts(config.ports, names);
+      setPendingRemoval({
+        subscription: sub,
+        nodeCount: names.length,
+        affectedPorts: affected.map(formatAffectedPort),
+      });
     },
-    [applySnapshot, pushToast],
+    [config.nodes, config.ports],
   );
 
-  const submitManualImport = useCallback(async () => {
-    const content = manualContent.trim();
-    if (!content) {
-      pushToast('warn', '请粘贴 Clash YAML 或节点分享链接');
-      return;
-    }
-    setImportingManual(true);
+  const cancelRemoveSubscription = useCallback(() => {
+    if (removing) return;
+    setPendingRemoval(null);
+  }, [removing]);
+
+  /** 确认删除来源（连同其节点；依赖这些节点的已启用端口由后端停用） */
+  const confirmRemoveSubscription = useCallback(async () => {
+    if (!pendingRemoval) return;
+    const { subscription: sub, affectedPorts } = pendingRemoval;
+    setRemoving(true);
     try {
-      const snapshot = await tauriBridge.importManualNodes(
-        manualName.trim() || null,
-        content,
-      );
+      const snapshot = await tauriBridge.deleteSubscription(sub.id);
       applySnapshot(snapshot);
-      setManualModalOpen(false);
-      setManualName('');
-      setManualContent('');
-      pushToast('success', '手动节点导入成功');
+      setPendingRemoval(null);
+      pushToast(
+        'info',
+        affectedPorts.length > 0
+          ? `已删除来源「${sub.name}」，${affectedPorts.length} 个端口待重选节点`
+          : `已删除来源「${sub.name}」`,
+      );
     } catch (err) {
-      pushToast('error', extractErrorMessage(err));
+      pushToast('error', `删除来源失败：${extractErrorMessage(err)}`);
     } finally {
-      setImportingManual(false);
+      setRemoving(false);
     }
-  }, [manualContent, manualName, applySnapshot, pushToast]);
+  }, [pendingRemoval, applySnapshot, pushToast]);
 
   const copySubscriptionUrl = useCallback(
     async (url: string) => {
@@ -145,25 +140,16 @@ export function useSubscriptionsViewModel({
   return {
     subscriptions: config.subscriptions,
     sidebarSummary,
-    urlInput,
-    setUrlInput,
-    nameInput,
-    setNameInput,
-    adding,
+    hasRemote,
     refreshingIds,
-    deletingIds,
-    manualModalOpen,
-    setManualModalOpen,
-    manualName,
-    setManualName,
-    manualContent,
-    setManualContent,
-    importingManual,
-    submitSubscription,
+    refreshingAll,
     refreshOne,
     refreshAll,
-    removeSubscription,
-    submitManualImport,
     copySubscriptionUrl,
+    pendingRemoval,
+    removing,
+    requestRemoveSubscription,
+    cancelRemoveSubscription,
+    confirmRemoveSubscription,
   };
 }

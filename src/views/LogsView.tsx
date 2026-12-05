@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { Copy, Search, Trash2 } from 'lucide-react';
+import { SegmentedControl, type SegmentedOption } from '../components/SegmentedControl';
 import type {
   LogLevelFilter,
   useLogsViewModel,
@@ -9,11 +10,11 @@ interface LogsViewProps {
   vm: ReturnType<typeof useLogsViewModel>;
 }
 
-const LEVELS: Array<{ id: LogLevelFilter; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'info', label: '信息' },
-  { id: 'warn', label: '警告' },
-  { id: 'error', label: '错误' },
+const LEVEL_OPTIONS: Array<SegmentedOption<LogLevelFilter>> = [
+  { value: 'all', label: '全部' },
+  { value: 'info', label: '信息' },
+  { value: 'warn', label: '警告' },
+  { value: 'error', label: '错误' },
 ];
 
 /** 工具栏的描边小按钮（复制 / 清空） */
@@ -92,29 +93,12 @@ export const LogsView: React.FC<LogsViewProps> = ({ vm }) => {
 
       {/* 过滤栏 */}
       <div className="flex shrink-0 items-center gap-2 px-6 pb-3">
-        <div
-          className="flex items-center rounded-lg p-0.5"
-          style={{ backgroundColor: 'var(--bg-canvas)' }}
-        >
-          {LEVELS.map((lv) => (
-            <button
-              key={lv.id}
-              type="button"
-              onClick={() => vm.setLevelFilter(lv.id)}
-              className="cursor-pointer rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors"
-              style={{
-                backgroundColor:
-                  vm.levelFilter === lv.id ? 'var(--bg-surface)' : 'transparent',
-                color:
-                  vm.levelFilter === lv.id
-                    ? 'var(--text-primary)'
-                    : 'var(--text-muted)',
-              }}
-            >
-              {lv.label}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          ariaLabel="日志级别"
+          options={LEVEL_OPTIONS}
+          value={vm.levelFilter}
+          onChange={vm.setLevelFilter}
+        />
 
         <div className="relative flex-1">
           <Search

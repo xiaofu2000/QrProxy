@@ -1,6 +1,6 @@
 import React from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
-import { getDelayLevel } from '../models/formatters';
+import { formatDelayText, getDelayLevel } from '../models/formatters';
 import type { DelayStatus } from '../models/types';
 import { delayLevelColor } from './statusColors';
 
@@ -34,13 +34,7 @@ export const DelayButton: React.FC<DelayButtonProps> = ({
     ? 'var(--text-muted)'
     : delayLevelColor(getDelayLevel(delayMs, status));
 
-  const text = unavailable
-    ? '—'
-    : status === 'timeout'
-      ? '超时'
-      : status === 'ok' && delayMs
-        ? `${delayMs} ms`
-        : '测速';
+  const text = unavailable ? '—' : formatDelayText(delayMs, status);
 
   return (
     <button

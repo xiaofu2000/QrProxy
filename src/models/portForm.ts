@@ -1,4 +1,4 @@
-import { getEffectiveHops } from './formatters';
+import { formatDelayText, getEffectiveHops } from './formatters';
 import {
   AUTO_REJECTED_HINT,
   describeHopChoice,
@@ -129,13 +129,6 @@ export interface EditorHopView {
   sub: string;
 }
 
-/** 节点延迟的简短文本 */
-function nodeDelayText(node: ProxyNode): string {
-  if (node.delayStatus === 'timeout') return '超时';
-  if (node.delayStatus === 'ok' && node.delayMs) return `${node.delayMs} ms`;
-  return '未测速';
-}
-
 /**
  * 计算编辑抽屉中各跳卡片的展示信息
  */
@@ -168,7 +161,7 @@ export function describeEditorHops(
         isExit,
         missing: false,
         label: node.name,
-        sub: `${node.protocol.toUpperCase()} · ${nodeDelayText(node)}`,
+        sub: `${node.protocol.toUpperCase()} · ${formatDelayText(node.delayMs, node.delayStatus)}`,
       };
     }
     let sub = '必选';

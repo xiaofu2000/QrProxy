@@ -108,6 +108,20 @@ export function getDelayLevel(
 }
 
 /**
+ * 延迟的展示文字：「68 ms」/「超时」/「未测速」。
+ * 端口行、节点行、节点选择器与编辑抽屉共用这一处，避免各写各的说法。
+ */
+export function formatDelayText(
+  delayMs: number | null | undefined,
+  status: DelayStatus,
+): string {
+  const level = getDelayLevel(delayMs, status);
+  if (level === 'timeout') return '超时';
+  if (level === 'untested') return '未测速';
+  return `${delayMs} ms`;
+}
+
+/**
  * 拼接供用户复制到浏览器或脚本的代理地址
  */
 export function buildProxyAddress(

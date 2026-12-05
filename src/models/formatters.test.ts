@@ -3,6 +3,7 @@ import {
   aggregateSubscriptionSummary,
   buildProxyAddress,
   formatBytes,
+  formatDelayText,
   formatExpireDate,
   formatSpeed,
   getDelayLevel,
@@ -63,6 +64,11 @@ describe('formatters 纯函数测试', () => {
     expect(getDelayLevel(260, 'ok')).toBe('medium');
     expect(getDelayLevel(650, 'ok')).toBe('poor');
     expect(getDelayLevel(null, 'timeout')).toBe('timeout');
+
+    expect(formatDelayText(68, 'ok')).toBe('68 ms');
+    expect(formatDelayText(null, 'timeout')).toBe('超时');
+    expect(formatDelayText(null, 'untested')).toBe('未测速');
+    expect(formatDelayText(0, 'ok')).toBe('未测速');
 
     const ports: PortMapping[] = [
       {

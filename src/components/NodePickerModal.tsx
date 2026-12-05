@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ClipboardPaste, Search, X } from 'lucide-react';
-import { getDelayLevel } from '../models/formatters';
+import { formatDelayText, getDelayLevel } from '../models/formatters';
 import { AUTO_ONLY_FIRST_HOP_HINT, normalizeRegionFilter } from '../models/portChain';
 import { countRegionCandidates } from '../models/portRegion';
 import {
@@ -36,10 +36,10 @@ interface NodePickerModalProps {
 
 /** 节点延迟的文字与颜色 */
 function delayDisplay(node: ProxyNode): { text: string; color: string } {
-  const level = getDelayLevel(node.delayMs, node.delayStatus);
-  const text =
-    level === 'timeout' ? '超时' : level === 'untested' ? '未测' : `${node.delayMs} ms`;
-  return { text, color: delayLevelColor(level) };
+  return {
+    text: formatDelayText(node.delayMs, node.delayStatus),
+    color: delayLevelColor(getDelayLevel(node.delayMs, node.delayStatus)),
+  };
 }
 
 /**

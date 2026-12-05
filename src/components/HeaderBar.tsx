@@ -87,32 +87,20 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       style={SURFACE_STYLE}
     >
       <div className="flex items-center gap-2.5">
-        {/* 简洁端口分流 SVG 标识 */}
+        {/* 应用标识：与应用图标一致，端口写法里的冒号加 q，后面跟一根光标 */}
         <div
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-white shadow-xs"
+          className="flex h-7 w-7 items-center justify-center rounded-lg shadow-xs"
           style={{
-            background: 'linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%)',
+            background: 'linear-gradient(180deg, #1b1d21 0%, #08090b 100%)',
           }}
           aria-hidden="true"
         >
-          <svg
-            viewBox="0 0 24 24"
-            className="h-4 w-4"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <circle cx="5" cy="7" r="2" fill="currentColor" stroke="none" />
-            <circle cx="5" cy="12" r="2" fill="currentColor" stroke="none" />
-            <circle cx="5" cy="17" r="2" fill="currentColor" stroke="none" />
-            <path d="M7 7h8" />
-            <path d="M7 12h10" />
-            <path d="M7 17h8" />
-            <circle cx="17.5" cy="7" r="2.2" />
-            <circle cx="19.5" cy="12" r="2.2" />
-            <circle cx="17.5" cy="17" r="2.2" />
+          <svg viewBox="0 0 28 28" className="h-7 w-7" fill="none">
+            <circle cx="6.9" cy="9.9" r="1.45" fill="#59D499" />
+            <circle cx="6.9" cy="15.3" r="1.45" fill="#59D499" />
+            <circle cx="14.1" cy="12.65" r="3.9" stroke="#F4F4F1" strokeWidth="2.45" />
+            <path d="M17.95 7.55V22.1" stroke="#F4F4F1" strokeWidth="2.45" />
+            <rect x="21.55" y="7.55" width="1.05" height="10.2" rx="0.5" fill="#FF6363" />
           </svg>
         </div>
         <div className="flex items-baseline gap-2">

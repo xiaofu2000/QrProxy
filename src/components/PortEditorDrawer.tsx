@@ -24,7 +24,9 @@ import {
   type PortCheckResult,
   type ProxyNode,
 } from '../models/types';
+import { hopRoleColors } from './statusColors';
 import { Switch } from './Switch';
+import { OUTLINE_BUTTON_STYLE, SURFACE_STYLE } from './uiStyles';
 import { useEscapeKey } from './useEscapeKey';
 
 /** 抽屉内可直接修改的草稿字段 */
@@ -149,10 +151,7 @@ export const PortEditorDrawer: React.FC<PortEditorDrawerProps> = ({
           onSave();
         }}
         className="flex h-full w-[460px] max-w-full flex-col border-l shadow-2xl transition-transform duration-200 ease-out starting:translate-x-full"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-        }}
+        style={SURFACE_STYLE}
       >
         {/* 头部 */}
         <div
@@ -285,16 +284,7 @@ export const PortEditorDrawer: React.FC<PortEditorDrawerProps> = ({
                 </li>
 
                 {hopViews.map((view, idx) => {
-                  const roleBg = view.missing
-                    ? 'var(--danger-bg)'
-                    : view.isExit
-                      ? 'var(--success-bg)'
-                      : 'var(--accent-soft)';
-                  const roleFg = view.missing
-                    ? 'var(--danger-text)'
-                    : view.isExit
-                      ? 'var(--success-text)'
-                      : 'var(--accent)';
+                  const role = hopRoleColors(view.missing, view.isExit);
                   return (
                     <React.Fragment key={idx}>
                       {renderInsertSlot(idx)}
@@ -305,10 +295,10 @@ export const PortEditorDrawer: React.FC<PortEditorDrawerProps> = ({
                           borderColor: view.missing ? 'var(--danger-text)' : 'var(--border-subtle)',
                         }}
                       >
-                        <RailDot color={roleFg} />
+                        <RailDot color={role.fg} />
                         <span
                           className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium"
-                          style={{ backgroundColor: roleBg, color: roleFg }}
+                          style={{ backgroundColor: role.bg, color: role.fg }}
                         >
                           {view.roleLong}
                         </span>
@@ -507,10 +497,7 @@ export const PortEditorDrawer: React.FC<PortEditorDrawerProps> = ({
             onClick={onClose}
             disabled={saving}
             className="shrink-0 cursor-pointer rounded-lg border px-4 py-1.5 text-[13px] font-medium transition-colors hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
-            style={{
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-secondary)',
-            }}
+            style={OUTLINE_BUTTON_STYLE}
           >
             取消
           </button>

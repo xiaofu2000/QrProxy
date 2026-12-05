@@ -13,7 +13,9 @@ import { DelayButton } from '../components/DelayButton';
 import { NodePickerModal } from '../components/NodePickerModal';
 import { PortCopyButton } from '../components/PortCopyButton';
 import { PortEditorDrawer } from '../components/PortEditorDrawer';
+import { hopRoleColors } from '../components/statusColors';
 import { Switch } from '../components/Switch';
+import { EMPTY_STATE_CLASS, EMPTY_STATE_STYLE, SURFACE_STYLE } from '../components/uiStyles';
 import type { PortHopChip } from '../models/portRows';
 import type {
   PortRowViewModel,
@@ -50,16 +52,7 @@ const HopChipButton: React.FC<{
   enabled: boolean;
   onClick: () => void;
 }> = ({ hop, enabled, onClick }) => {
-  const roleBg = hop.missing
-    ? 'var(--danger-bg)'
-    : hop.isExit
-      ? 'var(--success-bg)'
-      : 'var(--accent-soft)';
-  const roleFg = hop.missing
-    ? 'var(--danger-text)'
-    : hop.isExit
-      ? 'var(--success-text)'
-      : 'var(--accent)';
+  const role = hopRoleColors(hop.missing, hop.isExit);
   const labelColor = hop.missing
     ? 'var(--danger-text)'
     : enabled
@@ -79,7 +72,7 @@ const HopChipButton: React.FC<{
     >
       <span
         className="shrink-0 rounded px-1 text-[10.5px] font-medium"
-        style={{ backgroundColor: roleBg, color: roleFg }}
+        style={{ backgroundColor: role.bg, color: role.fg }}
       >
         {hop.roleLabel}
       </span>
@@ -321,11 +314,8 @@ export const PortsView: React.FC<PortsViewProps> = ({ vm, onGoToNodes }) => {
 
         {vm.rows.length === 0 ? (
           <div
-            className="flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-14 text-center"
-            style={{
-              borderColor: 'var(--border-strong)',
-              backgroundColor: 'var(--bg-surface)',
-            }}
+            className={EMPTY_STATE_CLASS}
+            style={EMPTY_STATE_STYLE}
           >
             <div
               className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl"
@@ -365,10 +355,7 @@ export const PortsView: React.FC<PortsViewProps> = ({ vm, onGoToNodes }) => {
         ) : (
           <ul
             className="@container rounded-xl border"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-subtle)',
-            }}
+            style={SURFACE_STYLE}
           >
             {vm.rows.map(renderRow)}
           </ul>

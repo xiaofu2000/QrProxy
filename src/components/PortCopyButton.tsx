@@ -1,6 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Check, ChevronDown, Copy } from 'lucide-react';
 import type { CopyFormatOption } from '../models/portRows';
+import { SURFACE_STYLE } from './uiStyles';
+import { useClickOutside } from './useClickOutside';
 import { useEscapeKey } from './useEscapeKey';
 
 interface PortCopyButtonProps {
@@ -32,17 +34,12 @@ export const PortCopyButton: React.FC<PortCopyButtonProps> = ({
   const [openUp, setOpenUp] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
-  useEscapeKey(open, () => setOpen(false));
+  const closeMenu = () => setOpen(false);
+
+  useEscapeKey(open, closeMenu);
 
   // 点击按钮与菜单以外的任何地方时收起
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      if (!wrapperRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener('pointerdown', handlePointerDown);
-    return () => document.removeEventListener('pointerdown', handlePointerDown);
-  }, [open]);
+  useClickOutside(wrapperRef, open, closeMenu);
 
   const toggleMenu = () => {
     if (!open && wrapperRef.current) {
@@ -91,10 +88,7 @@ export const PortCopyButton: React.FC<PortCopyButtonProps> = ({
           className={`absolute right-0 z-30 w-[300px] max-w-[calc(100vw-48px)] overflow-hidden rounded-lg border py-1 shadow-lg ${
             openUp ? 'bottom-full mb-1' : 'top-full mt-1'
           }`}
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-          }}
+          style={SURFACE_STYLE}
         >
           {formats.map((f) => (
             <button
@@ -102,7 +96,7 @@ export const PortCopyButton: React.FC<PortCopyButtonProps> = ({
               type="button"
               role="menuitem"
               onClick={() => {
-                setOpen(false);
+                closeMenu();
                 onCopy(f.text);
               }}
               className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-black/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500"

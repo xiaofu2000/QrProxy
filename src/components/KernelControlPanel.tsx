@@ -1,6 +1,7 @@
 import React, { useId } from 'react';
 import { Play, Power, RotateCw, ScrollText } from 'lucide-react';
 import type { KernelStatus } from '../models/types';
+import { OUTLINE_BUTTON_STYLE, SURFACE_STYLE } from './uiStyles';
 
 interface KernelControlPanelProps {
   /** 浮层元素 id（供状态按钮的 aria-controls 引用） */
@@ -60,10 +61,7 @@ export const KernelControlPanel: React.FC<KernelControlPanelProps> = ({
       role="dialog"
       aria-labelledby={titleId}
       className="absolute top-full right-0 z-30 mt-2 flex w-[280px] max-w-[calc(100vw-2.5rem)] flex-col gap-2.5 rounded-xl border p-3.5 shadow-lg"
-      style={{
-        backgroundColor: 'var(--bg-surface)',
-        borderColor: 'var(--border-subtle)',
-      }}
+      style={SURFACE_STYLE}
     >
       <div className="min-w-0">
         <div
@@ -91,10 +89,7 @@ export const KernelControlPanel: React.FC<KernelControlPanelProps> = ({
             disabled={disabled}
             onClick={onRestart}
             className={SECONDARY_BTN}
-            style={{
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-secondary)',
-            }}
+            style={OUTLINE_BUTTON_STYLE}
           >
             <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
             <span>重启</span>

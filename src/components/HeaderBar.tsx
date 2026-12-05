@@ -1,7 +1,9 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import type { KernelStatus } from '../models/types';
 import { KernelControlPanel } from './KernelControlPanel';
+import { SURFACE_STYLE } from './uiStyles';
+import { useClickOutside } from './useClickOutside';
 import { useEscapeKey } from './useEscapeKey';
 
 interface HeaderBarProps {
@@ -40,16 +42,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   });
 
   // 点击浮层与状态按钮以外的区域时收起
-  useEffect(() => {
-    if (!menuOpen) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      if (!wrapperRef.current?.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', handlePointerDown);
-    return () => document.removeEventListener('pointerdown', handlePointerDown);
-  }, [menuOpen]);
+  useClickOutside(wrapperRef, menuOpen, closeMenu);
 
   const statusMeta = (() => {
     switch (kernel.state) {
@@ -91,10 +84,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   return (
     <header
       className="flex h-[52px] shrink-0 items-center justify-between border-b px-5 select-none"
-      style={{
-        backgroundColor: 'var(--bg-surface)',
-        borderColor: 'var(--border-subtle)',
-      }}
+      style={SURFACE_STYLE}
     >
       <div className="flex items-center gap-2.5">
         {/* 简洁端口分流 SVG 标识 */}

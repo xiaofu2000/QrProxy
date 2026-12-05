@@ -1,5 +1,10 @@
 import React, { useEffect, useId, useRef } from 'react';
 import { AlertTriangle, Loader2 } from 'lucide-react';
+import {
+  DIALOG_CANCEL_BUTTON_CLASS,
+  OUTLINE_BUTTON_STYLE,
+  SURFACE_STYLE,
+} from './uiStyles';
 import { useEscapeKey } from './useEscapeKey';
 
 interface ConfirmDialogProps {
@@ -11,9 +16,8 @@ interface ConfirmDialogProps {
   impactTitle?: string;
   /** 影响清单（为空时不显示影响区块） */
   impactItems?: string[];
+  /** 确认按钮文字（按钮为红色，用于删除这类危险操作） */
   confirmLabel: string;
-  /** 危险操作：确认按钮为红色 */
-  danger?: boolean;
   /** 执行中：按钮禁用，遮罩与 Esc 不可关闭 */
   busy?: boolean;
   onConfirm: () => void;
@@ -31,7 +35,6 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   impactTitle,
   impactItems = [],
   confirmLabel,
-  danger = false,
   busy = false,
   onConfirm,
   onCancel,
@@ -63,10 +66,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         aria-labelledby={titleId}
         aria-describedby={bodyId}
         className="flex w-full max-w-[420px] flex-col gap-3 rounded-2xl border p-5 shadow-2xl"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-        }}
+        style={SURFACE_STYLE}
       >
         <h3
           id={titleId}
@@ -113,11 +113,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="cursor-pointer rounded-lg border px-4 py-1.5 text-[13px] font-medium transition-colors hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
-            style={{
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-secondary)',
-            }}
+            className={DIALOG_CANCEL_BUTTON_CLASS}
+            style={OUTLINE_BUTTON_STYLE}
           >
             取消
           </button>
@@ -126,7 +123,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
             disabled={busy}
             onClick={onConfirm}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-4 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
-            style={{ backgroundColor: danger ? '#dc2626' : 'var(--accent)' }}
+            style={{ backgroundColor: '#dc2626' }}
           >
             {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             <span>{confirmLabel}</span>

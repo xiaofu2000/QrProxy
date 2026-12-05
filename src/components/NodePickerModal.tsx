@@ -10,6 +10,8 @@ import {
   type Subscription,
 } from '../models/types';
 import { SegmentedControl } from './SegmentedControl';
+import { delayLevelColor } from './statusColors';
+import { FIELD_STYLE, SURFACE_STYLE } from './uiStyles';
 import { useEscapeKey } from './useEscapeKey';
 
 type PickerTab = 'fixed' | 'auto';
@@ -35,18 +37,9 @@ interface NodePickerModalProps {
 /** 节点延迟的文字与颜色 */
 function delayDisplay(node: ProxyNode): { text: string; color: string } {
   const level = getDelayLevel(node.delayMs, node.delayStatus);
-  switch (level) {
-    case 'good':
-      return { text: `${node.delayMs} ms`, color: 'var(--success-text)' };
-    case 'medium':
-      return { text: `${node.delayMs} ms`, color: 'var(--warn-text)' };
-    case 'poor':
-      return { text: `${node.delayMs} ms`, color: 'var(--danger-text)' };
-    case 'timeout':
-      return { text: '超时', color: 'var(--danger-text)' };
-    default:
-      return { text: '未测', color: 'var(--text-muted)' };
-  }
+  const text =
+    level === 'timeout' ? '超时' : level === 'untested' ? '未测' : `${node.delayMs} ms`;
+  return { text, color: delayLevelColor(level) };
 }
 
 /**
@@ -145,10 +138,7 @@ export const NodePickerModal: React.FC<NodePickerModalProps> = ({
         aria-modal="true"
         aria-labelledby="node-picker-title"
         className="flex max-h-[80vh] w-full max-w-[440px] flex-col overflow-hidden rounded-2xl border shadow-2xl"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-        }}
+        style={SURFACE_STYLE}
       >
         {/* 标题 */}
         <div
@@ -222,11 +212,7 @@ export const NodePickerModal: React.FC<NodePickerModalProps> = ({
                   placeholder="搜索节点名称或协议…"
                   aria-label="搜索节点"
                   className="w-full rounded-lg border py-1.5 pr-3 pl-8 text-[13px] focus:border-blue-500 focus:outline-none"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
+                  style={FIELD_STYLE}
                 />
               </div>
             </div>
@@ -377,11 +363,7 @@ export const NodePickerModal: React.FC<NodePickerModalProps> = ({
                   }}
                   placeholder="例如：IEPL|专线"
                   className="min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
+                  style={FIELD_STYLE}
                 />
                 <button
                   type="button"

@@ -2,6 +2,7 @@ import React from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
 import { getDelayLevel } from '../models/formatters';
 import type { DelayStatus } from '../models/types';
+import { delayLevelColor } from './statusColors';
 
 interface DelayButtonProps {
   delayMs: number | null;
@@ -29,16 +30,9 @@ export const DelayButton: React.FC<DelayButtonProps> = ({
   ariaLabel,
   onTest,
 }) => {
-  const level = getDelayLevel(delayMs, status);
   const color = unavailable
     ? 'var(--text-muted)'
-    : level === 'good'
-      ? 'var(--success-text)'
-      : level === 'medium'
-        ? 'var(--warn-text)'
-        : level === 'poor' || level === 'timeout'
-          ? 'var(--danger-text)'
-          : 'var(--text-muted)';
+    : delayLevelColor(getDelayLevel(delayMs, status));
 
   const text = unavailable
     ? '—'

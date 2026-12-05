@@ -16,6 +16,14 @@ const LEVELS: Array<{ id: LogLevelFilter; label: string }> = [
   { id: 'error', label: '错误' },
 ];
 
+/** 工具栏的描边小按钮（复制 / 清空） */
+const TOOLBAR_BTN_CLASS =
+  'inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[12.5px] font-medium transition-colors hover:bg-black/[0.03] disabled:opacity-45';
+const TOOLBAR_BTN_STYLE: React.CSSProperties = {
+  borderColor: 'var(--border-subtle)',
+  color: 'var(--text-secondary)',
+};
+
 /**
  * 实时日志视图：展示应用操作记录与 mihomo 内核输出
  */
@@ -62,11 +70,8 @@ export const LogsView: React.FC<LogsViewProps> = ({ vm }) => {
             type="button"
             disabled={vm.filteredLogs.length === 0}
             onClick={vm.copyFilteredLogs}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[12.5px] font-medium transition-colors hover:bg-black/[0.03] disabled:opacity-45"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
+            className={TOOLBAR_BTN_CLASS}
+            style={TOOLBAR_BTN_STYLE}
           >
             <Copy className="h-3.5 w-3.5" />
             <span>复制</span>
@@ -76,11 +81,8 @@ export const LogsView: React.FC<LogsViewProps> = ({ vm }) => {
             type="button"
             disabled={vm.totalLogs === 0}
             onClick={vm.clearLogs}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[12.5px] font-medium transition-colors hover:bg-black/[0.03] disabled:opacity-45"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
+            className={TOOLBAR_BTN_CLASS}
+            style={TOOLBAR_BTN_STYLE}
           >
             <Trash2 className="h-3.5 w-3.5" />
             <span>清空</span>

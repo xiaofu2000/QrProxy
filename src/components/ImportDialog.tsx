@@ -2,6 +2,12 @@ import React, { useEffect, useId, useRef } from 'react';
 import { AlertCircle, Loader2, X } from 'lucide-react';
 import type { useImportViewModel } from '../viewmodels/useImportViewModel';
 import { SegmentedControl } from './SegmentedControl';
+import {
+  DIALOG_CANCEL_BUTTON_CLASS,
+  FIELD_STYLE,
+  OUTLINE_BUTTON_STYLE,
+  SURFACE_STYLE,
+} from './uiStyles';
 import { useEscapeKey } from './useEscapeKey';
 
 interface ImportDialogProps {
@@ -53,10 +59,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ vm }) => {
         aria-labelledby={titleId}
         onSubmit={handleSubmit}
         className="flex w-full max-w-[540px] flex-col gap-3 rounded-2xl border p-5 shadow-2xl"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-        }}
+        style={SURFACE_STYLE}
       >
         <div className="flex items-center justify-between">
           <h3
@@ -89,11 +92,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ vm }) => {
           spellCheck={false}
           placeholder="粘贴任意一种：订阅链接 / 分享链接（多行）/ Clash YAML / ip:port:user:pass"
           className="font-mono-tabular max-h-[40vh] min-h-[96px] w-full resize-y rounded-lg border p-3 text-[12.5px] focus:border-blue-500 focus:outline-none disabled:opacity-70"
-          style={{
-            backgroundColor: 'var(--bg-canvas)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-primary)',
-          }}
+          style={FIELD_STYLE}
         />
 
         <div
@@ -116,11 +115,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ vm }) => {
                 aria-label={vm.nameLabel}
                 placeholder={vm.nameLabel}
                 className="min-w-[180px] flex-1 rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-canvas)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
+                style={FIELD_STYLE}
               />
             )}
             {vm.showProtocol && (
@@ -156,11 +151,8 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ vm }) => {
             type="button"
             disabled={vm.busy}
             onClick={vm.close}
-            className="cursor-pointer rounded-lg border px-4 py-1.5 text-[13px] font-medium transition-colors hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
-            style={{
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-secondary)',
-            }}
+            className={DIALOG_CANCEL_BUTTON_CLASS}
+            style={OUTLINE_BUTTON_STYLE}
           >
             取消
           </button>

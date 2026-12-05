@@ -9,6 +9,11 @@ import {
 } from 'lucide-react';
 import { SegmentedControl, type SegmentedOption } from '../components/SegmentedControl';
 import { Switch } from '../components/Switch';
+import {
+  FIELD_STYLE,
+  OUTLINE_BUTTON_STYLE,
+  SURFACE_STYLE,
+} from '../components/uiStyles';
 import type { SettingsTextField } from '../models/settingsForm';
 import type { CloseBehavior, ThemeMode } from '../models/types';
 import type {
@@ -26,8 +31,12 @@ const THEME_OPTIONS: Array<SegmentedOption<ThemeMode>> = [
   { value: 'system', label: '跟随系统' },
 ];
 
+/** 等宽字体的整行输入框 / 下拉框（网卡、测速超时、检测周期） */
+const MONO_FIELD_CLASS =
+  'font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none';
+
 /**
- * 页头右侧的保存状态文字（代替原来的「保存设置」按钮）
+ * 页头右侧的保存状态文字
  */
 const SaveStatusText: React.FC<{ status: SettingsSaveStatus }> = ({ status }) => {
   const base = 'inline-flex min-w-0 items-center gap-1 text-[12.5px]';
@@ -121,10 +130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
         {/* 1. mihomo 内核管理 */}
         <section
           className="rounded-xl border p-4"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-          }}
+          style={SURFACE_STYLE}
         >
           <div>
             <h3
@@ -166,21 +172,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                   '例如：/opt/homebrew/bin/mihomo 或 C:\\mihomo\\mihomo.exe'
                 }
                 className="font-mono-tabular min-w-0 flex-1 rounded-lg border px-3 py-1.5 text-[12.5px] focus:border-blue-500 focus:outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-canvas)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
+                style={FIELD_STYLE}
               />
               <button
                 type="button"
                 disabled={vm.probing}
                 onClick={vm.probeBinary}
                 className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium hover:bg-black/[0.03] disabled:opacity-50"
-                style={{
-                  borderColor: 'var(--border-strong)',
-                  color: 'var(--text-secondary)',
-                }}
+                style={OUTLINE_BUTTON_STYLE}
               >
                 {vm.probing ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -233,10 +232,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
         {/* 2. 网络与出站规则（适配 antify 与多 VPN 共存场景） */}
         <section
           className="space-y-3.5 rounded-xl border p-4"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-          }}
+          style={SURFACE_STYLE}
         >
           <h3
             className="text-[14.5px] font-semibold"
@@ -275,12 +271,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                   e.target.value ? e.target.value : null,
                 )
               }
-              className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
+              className={MONO_FIELD_CLASS}
+              style={FIELD_STYLE}
             >
               <option value="">默认（跟随系统路由，不强制绑定网卡）</option>
               {vm.networkInterfaces.map((iface) => (
@@ -338,10 +330,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
         {/* 3. 测速与自动选最快参数 */}
         <section
           className="space-y-3 rounded-xl border p-4"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-          }}
+          style={SURFACE_STYLE}
         >
           <h3
             className="text-[14.5px] font-semibold"
@@ -364,11 +353,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               spellCheck={false}
               {...bindText('speedTestUrl')}
               className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[12.5px] focus:border-blue-500 focus:outline-none"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
+              style={FIELD_STYLE}
             />
           </div>
 
@@ -388,12 +373,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 max={30000}
                 step={500}
                 {...bindText('speedTestTimeoutMs')}
-                className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-canvas)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
+                className={MONO_FIELD_CLASS}
+                style={FIELD_STYLE}
               />
             </div>
 
@@ -412,12 +393,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 max={3600}
                 step={30}
                 {...bindText('autoTestIntervalSec')}
-                className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-canvas)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
+                className={MONO_FIELD_CLASS}
+                style={FIELD_STYLE}
               />
             </div>
           </div>
@@ -426,10 +403,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
         {/* 4. 常规与外观 */}
         <section
           className="space-y-3.5 rounded-xl border p-4"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-          }}
+          style={SURFACE_STYLE}
         >
           <h3
             className="text-[14.5px] font-semibold"
@@ -461,11 +435,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 vm.updateField('closeBehavior', e.target.value as CloseBehavior)
               }
               className="shrink-0 rounded-lg border px-2.5 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
+              style={FIELD_STYLE}
             >
               <option value="minimizeToTray">最小化到系统托盘</option>
               <option value="quit">直接退出并停止内核</option>
@@ -512,10 +482,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               type="button"
               onClick={vm.openDataDir}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium hover:bg-black/[0.03]"
-              style={{
-                borderColor: 'var(--border-strong)',
-                color: 'var(--text-secondary)',
-              }}
+              style={OUTLINE_BUTTON_STYLE}
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span>打开目录</span>

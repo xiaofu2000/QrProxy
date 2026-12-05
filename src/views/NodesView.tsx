@@ -18,6 +18,12 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DelayButton } from '../components/DelayButton';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
+  EMPTY_STATE_CLASS,
+  EMPTY_STATE_STYLE,
+  OUTLINE_BUTTON_STYLE,
+  SURFACE_STYLE,
+} from '../components/uiStyles';
+import {
   buildSourceMeta,
   getSourceTraffic,
   trafficBarColor,
@@ -48,8 +54,18 @@ const FOCUS_RING =
 /** 次要按钮（描边） */
 const SECONDARY_BTN = `inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors hover:bg-black/[0.03] disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING}`;
 
+/** 页头批量操作的次要按钮配色 */
+const SECONDARY_BTN_STYLE: React.CSSProperties = {
+  backgroundColor: 'var(--bg-surface)',
+  borderColor: 'var(--border-strong)',
+  color: 'var(--text-primary)',
+};
+
 /** 图标按钮 */
 const ICON_BTN = `shrink-0 cursor-pointer rounded-lg p-1.5 transition-colors hover:bg-black/[0.06] disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING}`;
+
+/** 删除图标按钮（悬停变红） */
+const DELETE_ICON_BTN = `${ICON_BTN} hover:bg-red-500/10 hover:text-red-600`;
 
 /**
  * 节点页：节点按来源（远程订阅 / 粘贴导入）分组展示，来源的刷新、流量与删除也在这里；
@@ -88,11 +104,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ vm, subsVm, onGoToPorts })
             disabled={vm.testingAll || vm.totalCount === 0}
             onClick={vm.testAllNodes}
             className={SECONDARY_BTN}
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-primary)',
-            }}
+            style={SECONDARY_BTN_STYLE}
           >
             {vm.testingAll ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -108,11 +120,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ vm, subsVm, onGoToPorts })
               disabled={subsVm.refreshingAll}
               onClick={subsVm.refreshAll}
               className={SECONDARY_BTN}
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-strong)',
-                color: 'var(--text-primary)',
-              }}
+              style={SECONDARY_BTN_STYLE}
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${subsVm.refreshingAll ? 'animate-spin' : ''}`}
@@ -193,10 +201,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ vm, subsVm, onGoToPorts })
               type="button"
               onClick={() => vm.setSearchQuery('')}
               className={`${SECONDARY_BTN} mt-3.5`}
-              style={{
-                borderColor: 'var(--border-strong)',
-                color: 'var(--text-secondary)',
-              }}
+              style={OUTLINE_BUTTON_STYLE}
             >
               清除搜索
             </button>
@@ -230,7 +235,6 @@ export const NodesView: React.FC<NodesViewProps> = ({ vm, subsVm, onGoToPorts })
         impactTitle="这些端口正在用其中的节点，会被停用并标记待重选："
         impactItems={pendingRemoval?.affectedPorts}
         confirmLabel="删除来源"
-        danger
         busy={subsVm.removing}
         onConfirm={() => void subsVm.confirmRemoveSubscription()}
         onCancel={subsVm.cancelRemoveSubscription}
@@ -252,7 +256,6 @@ export const NodesView: React.FC<NodesViewProps> = ({ vm, subsVm, onGoToPorts })
         impactTitle="这些端口正在用这个节点，会被停用并标记待重选："
         impactItems={pendingDelete?.affectedPorts}
         confirmLabel="删除节点"
-        danger
         busy={vm.deletingNode}
         onConfirm={() => void vm.confirmDeleteNode()}
         onCancel={vm.cancelDeleteNode}
@@ -266,11 +269,8 @@ export const NodesView: React.FC<NodesViewProps> = ({ vm, subsVm, onGoToPorts })
  */
 const EmptyState: React.FC<{ onImport: () => void }> = ({ onImport }) => (
   <div
-    className="flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-14 text-center"
-    style={{
-      borderColor: 'var(--border-strong)',
-      backgroundColor: 'var(--bg-surface)',
-    }}
+    className={EMPTY_STATE_CLASS}
+    style={EMPTY_STATE_STYLE}
   >
     <Globe
       className="mb-3 h-9 w-9 opacity-40"
@@ -326,10 +326,7 @@ const SourceGroupCard: React.FC<SourceGroupCardProps> = ({
   return (
     <section
       className="overflow-hidden rounded-xl border"
-      style={{
-        backgroundColor: 'var(--bg-surface)',
-        borderColor: 'var(--border-subtle)',
-      }}
+      style={SURFACE_STYLE}
       aria-label={`来源 ${group.name}`}
     >
       {/* 组头 */}
@@ -422,7 +419,7 @@ const SourceGroupCard: React.FC<SourceGroupCardProps> = ({
                 onClick={() => subsVm.requestRemoveSubscription(sub)}
                 title="删除这个来源"
                 aria-label={`删除来源「${sub.name}」`}
-                className={`${ICON_BTN} hover:bg-red-500/10 hover:text-red-600`}
+                className={DELETE_ICON_BTN}
                 style={{ color: 'var(--text-muted)' }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -578,7 +575,7 @@ const NodeRow: React.FC<NodeRowProps> = ({
           onClick={onDelete}
           title="删除节点"
           aria-label={`删除节点「${node.name}」`}
-          className={`${ICON_BTN} hover:bg-red-500/10 hover:text-red-600`}
+          className={DELETE_ICON_BTN}
           style={{ color: 'var(--text-muted)' }}
         >
           <Trash2 className="h-3.5 w-3.5" />

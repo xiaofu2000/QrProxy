@@ -1,51 +1,118 @@
 import React from 'react';
 import {
+  Check,
   FolderOpen,
   Loader2,
   RotateCw,
-  Save,
   SearchCheck,
   ShieldCheck,
 } from 'lucide-react';
+import { SegmentedControl, type SegmentedOption } from '../components/SegmentedControl';
 import { Switch } from '../components/Switch';
+import type { SettingsTextField } from '../models/settingsForm';
 import type { CloseBehavior, ThemeMode } from '../models/types';
-import type { useSettingsViewModel } from '../viewmodels/useSettingsViewModel';
+import type {
+  SettingsSaveStatus,
+  useSettingsViewModel,
+} from '../viewmodels/useSettingsViewModel';
 
 interface SettingsViewProps {
   vm: ReturnType<typeof useSettingsViewModel>;
 }
 
+const THEME_OPTIONS: Array<SegmentedOption<ThemeMode>> = [
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '跟随系统' },
+];
+
 /**
- * 设置视图（内核启停已移到顶栏；本页只保留内核路径与检测）
+ * 页头右侧的保存状态文字（代替原来的「保存设置」按钮）
+ */
+const SaveStatusText: React.FC<{ status: SettingsSaveStatus }> = ({ status }) => {
+  const base = 'inline-flex min-w-0 items-center gap-1 text-[12.5px]';
+  let content: React.ReactNode;
+  switch (status.kind) {
+    case 'saving':
+      content = (
+        <span className={base} style={{ color: 'var(--text-muted)' }}>
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+          <span>保存中…</span>
+        </span>
+      );
+      break;
+    case 'saved':
+      content = (
+        <span className={base} style={{ color: 'var(--success-text)' }}>
+          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>已保存</span>
+        </span>
+      );
+      break;
+    case 'error':
+      content = (
+        <span
+          className={base}
+          style={{ color: 'var(--danger-text)' }}
+          title={status.message}
+        >
+          <span className="truncate">保存失败：{status.message}</span>
+        </span>
+      );
+      break;
+    default:
+      content = (
+        <span className={base} style={{ color: 'var(--text-muted)' }}>
+          更改即时生效
+        </span>
+      );
+  }
+  return (
+    <div role="status" aria-live="polite" className="flex min-w-0 justify-end">
+      {content}
+    </div>
+  );
+};
+
+/**
+ * 设置视图：所有设置项即时生效——开关、下拉、分段改动后立即保存，
+ * 文本与数字输入在失焦或回车时保存（内核启停在顶栏状态按钮里）
  */
 export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
-  const { draft, kernel } = vm;
+  const { settings, kernel } = vm;
+
+  /** 文本/数字输入框的通用绑定：本地编辑，失焦或回车时提交 */
+  const bindText = (field: SettingsTextField) => ({
+    value: vm.textValue(field),
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+      vm.editText(field, e.target.value),
+    onBlur: () => vm.commitText(field),
+    onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        vm.commitText(field);
+      }
+    },
+  });
+
+  const kernelSummary =
+    kernel.state === 'running'
+      ? `运行中 · 版本 ${kernel.version ?? '未知'} · PID ${kernel.pid ?? '-'} · 控制端 ${kernel.controllerAddr ?? '-'}`
+      : kernel.state === 'starting'
+        ? '正在启动…'
+        : kernel.errorMessage ?? '当前未运行';
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* 顶部标题与保存按钮 */}
-      <div className="flex shrink-0 items-center justify-between px-6 pt-5 pb-4">
+      {/* 顶部标题与保存状态 */}
+      <div className="flex shrink-0 items-center justify-between gap-4 px-6 pt-5 pb-4">
         <h2
-          className="text-[18px] font-semibold tracking-tight"
+          className="shrink-0 text-[18px] font-semibold tracking-tight"
           style={{ color: 'var(--text-primary)' }}
         >
           设置
         </h2>
-
-        <button
-          type="button"
-          disabled={!vm.isDirty || vm.saving}
-          onClick={vm.saveSettings}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-          style={{ backgroundColor: 'var(--accent)' }}
-        >
-          {vm.saving ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Save className="h-3.5 w-3.5" />
-          )}
-          <span>{vm.isDirty ? '保存设置' : '已保存'}</span>
-        </button>
+        <SaveStatusText status={vm.saveStatus} />
       </div>
 
       {/* 设置卡片区域 */}
@@ -58,24 +125,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3
-                className="text-[14.5px] font-semibold"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                mihomo 内核
-              </h3>
-              <p
-                className="mt-0.5 text-[12px]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {kernel.state === 'running'
-                  ? `运行中 · 版本 ${kernel.version ?? '未知'} · PID ${kernel.pid ?? '-'} · 控制端 ${kernel.controllerAddr ?? '-'}`
-                  : kernel.errorMessage ?? '当前未运行'}
-              </p>
-            </div>
-
+          <div>
+            <h3
+              className="text-[14.5px] font-semibold"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              mihomo 内核
+            </h3>
+            <p
+              className="mt-0.5 text-[12px] break-all"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {kernelSummary}
+            </p>
+            <p
+              className="mt-0.5 text-[12px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              启停内核在右上角的状态按钮里
+            </p>
           </div>
 
           <div className="mt-3.5">
@@ -90,13 +158,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               <input
                 id="mihomo-path"
                 type="text"
-                value={draft.mihomoPath ?? ''}
-                onChange={(e) =>
-                  vm.updateField(
-                    'mihomoPath',
-                    e.target.value ? e.target.value : null,
-                  )
-                }
+                spellCheck={false}
+                {...bindText('mihomoPath')}
                 placeholder={
                   kernel.binaryPath ??
                   '例如：/opt/homebrew/bin/mihomo 或 C:\\mihomo\\mihomo.exe'
@@ -139,6 +202,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               </p>
             )}
           </div>
+
+          <div
+            className="mt-3.5 flex items-center justify-between gap-3 border-t pt-3"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div>
+              <div
+                className="text-[13.5px] font-medium"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                启动应用时自动拉起内核
+              </div>
+              <div
+                className="text-[12px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                启动前会自动检测端口占用，发生冲突的端口将被安全暂挂
+              </div>
+            </div>
+            <Switch
+              checked={settings.autoStartKernel}
+              onChange={(v) => vm.updateField('autoStartKernel', v)}
+              ariaLabel="启动应用时自动拉起内核"
+            />
+          </div>
         </section>
 
         {/* 2. 网络与出站规则（适配 antify 与多 VPN 共存场景） */}
@@ -179,7 +267,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
             </div>
             <select
               id="outbound-iface"
-              value={draft.outboundInterface ?? ''}
+              value={settings.outboundInterface ?? ''}
               onChange={(e) =>
                 vm.updateField(
                   'outboundInterface',
@@ -200,12 +288,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                   {iface.isVirtual ? ' [虚拟网卡]' : ' [物理网卡]'}
                 </option>
               ))}
-              {draft.outboundInterface &&
+              {settings.outboundInterface &&
                 !vm.networkInterfaces.some(
-                  (i) => i.name === draft.outboundInterface,
+                  (i) => i.name === settings.outboundInterface,
                 ) && (
-                  <option value={draft.outboundInterface}>
-                    {draft.outboundInterface}（当前未检测到）
+                  <option value={settings.outboundInterface}>
+                    {settings.outboundInterface}（当前未检测到）
                   </option>
                 )}
             </select>
@@ -239,7 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               </div>
             </div>
             <Switch
-              checked={draft.enableUdp}
+              checked={settings.enableUdp}
               onChange={(v) => vm.updateField('enableUdp', v)}
               ariaLabel="开启 UDP 流量转发"
             />
@@ -272,8 +360,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
             <input
               id="speed-test-url"
               type="url"
-              value={draft.speedTestUrl}
-              onChange={(e) => vm.updateField('speedTestUrl', e.target.value)}
+              spellCheck={false}
+              {...bindText('speedTestUrl')}
               className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[12.5px] focus:border-blue-500 focus:outline-none"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
@@ -298,10 +386,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 min={1000}
                 max={30000}
                 step={500}
-                value={draft.speedTestTimeoutMs}
-                onChange={(e) =>
-                  vm.updateField('speedTestTimeoutMs', Number(e.target.value))
-                }
+                {...bindText('speedTestTimeoutMs')}
                 className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
@@ -325,10 +410,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 min={30}
                 max={3600}
                 step={30}
-                value={draft.autoTestIntervalSec}
-                onChange={(e) =>
-                  vm.updateField('autoTestIntervalSec', Number(e.target.value))
-                }
+                {...bindText('autoTestIntervalSec')}
                 className="font-mono-tabular w-full rounded-lg border px-3 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
@@ -340,7 +422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
           </div>
         </section>
 
-        {/* 3. 常规与外观 */}
+        {/* 4. 常规与外观 */}
         <section
           className="space-y-3.5 rounded-xl border p-4"
           style={{
@@ -357,37 +439,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
 
           <div className="flex items-center justify-between gap-3">
             <div>
-              <div
-                className="text-[13.5px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                启动应用时自动拉起内核
-              </div>
-              <div
-                className="text-[12px]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                启动前会自动检测端口占用，发生冲突的端口将被安全暂挂
-              </div>
-            </div>
-            <Switch
-              checked={draft.autoStartKernel}
-              onChange={(v) => vm.updateField('autoStartKernel', v)}
-              ariaLabel="启动应用时自动拉起内核"
-            />
-          </div>
-
-          <div
-            className="flex items-center justify-between gap-3 border-t pt-3"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <div>
-              <div
-                className="text-[13.5px] font-medium"
+              <label
+                htmlFor="close-behavior"
+                className="block text-[13.5px] font-medium"
                 style={{ color: 'var(--text-primary)' }}
               >
                 点击关闭窗口时
-              </div>
+              </label>
               <div
                 className="text-[12px]"
                 style={{ color: 'var(--text-muted)' }}
@@ -396,11 +454,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               </div>
             </div>
             <select
-              value={draft.closeBehavior}
+              id="close-behavior"
+              value={settings.closeBehavior}
               onChange={(e) =>
                 vm.updateField('closeBehavior', e.target.value as CloseBehavior)
               }
-              className="rounded-lg border px-2.5 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
+              className="shrink-0 rounded-lg border px-2.5 py-1.5 text-[13px] focus:border-blue-500 focus:outline-none"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
@@ -416,45 +475,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
             className="flex items-center justify-between gap-3 border-t pt-3"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <div>
-              <div
-                className="text-[13.5px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                界面主题
-              </div>
-            </div>
             <div
-              className="flex rounded-lg p-0.5"
-              style={{ backgroundColor: 'var(--bg-canvas)' }}
+              className="text-[13.5px] font-medium"
+              style={{ color: 'var(--text-primary)' }}
             >
-              {(
-                [
-                  { id: 'light', label: '浅色' },
-                  { id: 'dark', label: '深色' },
-                  { id: 'system', label: '跟随系统' },
-                ] as Array<{ id: ThemeMode; label: string }>
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => vm.updateField('theme', item.id)}
-                  className="cursor-pointer rounded-md px-3 py-1 text-[12.5px] font-medium transition-colors"
-                  style={{
-                    backgroundColor:
-                      draft.theme === item.id
-                        ? 'var(--bg-surface)'
-                        : 'transparent',
-                    color:
-                      draft.theme === item.id
-                        ? 'var(--text-primary)'
-                        : 'var(--text-muted)',
-                  }}
-                >
-                  {item.label}
-                </button>
-              ))}
+              界面主题
             </div>
+            <SegmentedControl
+              ariaLabel="界面主题"
+              options={THEME_OPTIONS}
+              value={settings.theme}
+              onChange={(v) => vm.updateField('theme', v)}
+            />
           </div>
 
           <div
@@ -490,7 +522,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
           </div>
         </section>
 
-        {/* 4. 零系统侵入原则声明 */}
+        {/* 5. 零系统侵入原则声明 */}
         <section
           className="flex items-start gap-2.5 rounded-xl border p-3.5 text-[12.5px]"
           style={{

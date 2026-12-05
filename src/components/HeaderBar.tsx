@@ -1,6 +1,8 @@
-import React from 'react';
-import { RefreshCw } from 'lucide-react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { ChevronDown, RefreshCw } from 'lucide-react';
 import type { KernelStatus } from '../models/types';
+import { KernelControlPanel } from './KernelControlPanel';
+import { useEscapeKey } from './useEscapeKey';
 
 interface HeaderBarProps {
   kernel: KernelStatus;
@@ -13,13 +15,42 @@ interface HeaderBarProps {
 }
 
 /**
- * 顶部状态栏：左侧显示应用标识与标题，右侧展示 mihomo 内核实时运行状态徽章
- * （公共约定：props 已固定；徽章点开的内核控制浮层待实现，暂时点击跳到日志）
+ * 顶部状态栏：左侧显示应用标识与标题，右侧是 mihomo 内核状态徽章；
+ * 点开徽章是内核控制浮层（启动 / 重启 / 停止、查看内核日志），内核是整个应用的总开关
  */
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   kernel,
-  onViewLogs: onStatusClick,
+  kernelBusy,
+  onStartKernel,
+  onStopKernel,
+  onRestartKernel,
+  onViewLogs,
 }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+
+  const closeMenu = () => setMenuOpen(false);
+
+  // Esc 收起浮层，并把焦点还给状态按钮
+  useEscapeKey(menuOpen, () => {
+    setMenuOpen(false);
+    triggerRef.current?.focus();
+  });
+
+  // 点击浮层与状态按钮以外的区域时收起
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (!wrapperRef.current?.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [menuOpen]);
+
   const statusMeta = (() => {
     switch (kernel.state) {
       case 'running':
@@ -44,7 +75,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           dotClass: 'bg-red-500',
           bgVar: 'var(--danger-bg)',
           textVar: 'var(--danger-text)',
-          title: kernel.errorMessage ?? 'mihomo 启动异常，点击查看设置或日志',
+          title: kernel.errorMessage ?? 'mihomo 启动异常，点击管理内核',
         };
       default:
         return {
@@ -52,7 +83,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           dotClass: 'bg-gray-400',
           bgVar: 'var(--bg-active-nav)',
           textVar: 'var(--text-secondary)',
-          title: '点击前往设置启动 mihomo 内核',
+          title: '内核未运行，点击启动 mihomo 内核',
         };
     }
   })();
@@ -110,26 +141,60 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={onStatusClick}
-        title={statusMeta.title}
-        className="inline-flex cursor-pointer items-center gap-2 rounded-full px-3 py-1 text-[12px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
-        style={{
-          backgroundColor: statusMeta.bgVar,
-          color: statusMeta.textVar,
-        }}
-      >
-        {kernel.state === 'starting' ? (
-          <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-        ) : (
-          <span
-            className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`}
+      <div ref={wrapperRef} className="relative">
+        <button
+          ref={triggerRef}
+          type="button"
+          onClick={() => setMenuOpen((v) => !v)}
+          title={statusMeta.title}
+          aria-haspopup="dialog"
+          aria-expanded={menuOpen}
+          aria-controls={menuOpen ? panelId : undefined}
+          className="inline-flex cursor-pointer items-center gap-2 rounded-full py-1 pr-2 pl-3 text-[12px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
+          style={{
+            backgroundColor: statusMeta.bgVar,
+            color: statusMeta.textVar,
+          }}
+        >
+          {kernel.state === 'starting' ? (
+            <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+          ) : (
+            <span
+              className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`}
+              aria-hidden="true"
+            />
+          )}
+          <span>{statusMeta.label}</span>
+          <ChevronDown
+            className={`h-3.5 w-3.5 transition-transform ${menuOpen ? 'rotate-180' : ''}`}
             aria-hidden="true"
           />
+        </button>
+
+        {menuOpen && (
+          <KernelControlPanel
+            id={panelId}
+            kernel={kernel}
+            kernelBusy={kernelBusy}
+            onStart={() => {
+              closeMenu();
+              onStartKernel();
+            }}
+            onStop={() => {
+              closeMenu();
+              onStopKernel();
+            }}
+            onRestart={() => {
+              closeMenu();
+              onRestartKernel();
+            }}
+            onViewLogs={() => {
+              closeMenu();
+              onViewLogs();
+            }}
+          />
         )}
-        <span>{statusMeta.label}</span>
-      </button>
+      </div>
     </header>
   );
 };

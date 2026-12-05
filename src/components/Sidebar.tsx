@@ -86,13 +86,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
       </nav>
 
-      {/* 左下角订阅剩余流量与到期时间 */}
+      {/* 左下角订阅剩余流量与到期时间（点击前往「节点」页查看订阅来源） */}
       <button
         type="button"
         onClick={() => onSelectTab('nodes')}
         className="w-full cursor-pointer border-t pt-3.5 text-left transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
         style={{ borderColor: 'var(--border-subtle)' }}
-        title="查看和管理订阅"
+        title="查看订阅来源"
       >
         <div
           className="tabular-nums text-[13px] font-medium"

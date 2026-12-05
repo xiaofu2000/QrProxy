@@ -1,0 +1,1019 @@
+use std::collections::HashMap;
+
+use chrono::Utc;
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
+use uuid::Uuid;
+
+use crate::config_gen::{
+    chain_exit_proxy_name, group_name_for_port, hop1_group_name_for_port, validate_chain_hops,
+};
+use crate::models::{
+    AppConfig, AppSettings, AppSnapshot, ChainHop, DelayStatus, KernelState, KernelStatus,
+    LogEntry, NetworkInterfaceInfo, PortCheckResult, PortMapping, PortMode, PortRuntimeStats,
+    PortUpsertInput, ProxyNode, QuickImportResult, Subscription,
+};
+use crate::port_check::{check_port_available, list_network_interfaces as detect_interfaces};
+use crate::subscription::{
+    deduplicate_nodes, fetch_subscription, parse_nodes_from_content, parse_quick_landing_node,
+};
+use crate::AppState;
+
+/// 获取应用完整状态快照（用于初始化和变更后同步）
+#[tauri::command]
+pub async fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    build_snapshot(&state).await
+}
+
+/// 实时检测某个端口是否可用（同时检查配置重复与系统实际端口占用）
+#[tauri::command]
+pub async fn check_port(
+    state: State<'_, AppState>,
+    port: u16,
+    allow_lan: bool,
+    ignore_port_id: Option<String>,
+) -> Result<PortCheckResult, String> {
+    let config = state.config.lock().await.clone();
+    if let Some(existing) = config.ports.iter().find(|p| {
+        p.port == port
+            && ignore_port_id
+                .as_deref()
+                .map(|id| id != p.id)
+                .unwrap_or(true)
+    }) {
+        return Ok(PortCheckResult {
+            port,
+            available: false,
+            reason: Some(format!(
+                "端口 {} 已在端口映射列表中存在{}",
+                existing.port,
+                if existing.name.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", existing.name)
+                }
+            )),
+        });
+    }
+
+    let owned = state.mihomo.owned_ports().await;
+    Ok(check_port_available(port, allow_lan, &owned))
+}
+
+/// 新建或编辑端口映射，并即时同步到 mihomo 内核
+#[tauri::command]
+pub async fn upsert_port(
+    state: State<'_, AppState>,
+    input: PortUpsertInput,
+) -> Result<AppSnapshot, String> {
+    let owned_ports = state.mihomo.owned_ports().await;
+
+    let mut config = state.config.lock().await;
+
+    // 1. 校验端口号合法性与配置内唯一性
+    if input.port < 1024 {
+        return Err("端口号必须在 1024 - 65535 之间（无需管理员权限）".to_string());
+    }
+    if config.ports.iter().any(|p| {
+        p.port == input.port
+            && input
+                .id
+                .as_deref()
+                .map(|id| id != p.id)
+                .unwrap_or(true)
+    }) {
+        return Err(format!("端口 {} 已存在，请更换其他端口号", input.port));
+    }
+
+    // 2. 规范化链路跳数组（支持单跳与 2-3 跳链式代理）并校验合法性
+    let normalized_hops: Vec<ChainHop> = if !input.chain_hops.is_empty() {
+        input
+            .chain_hops
+            .into_iter()
+            .map(|h| ChainHop {
+                mode: h.mode,
+                node_name: h.node_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                region_filter: h
+                    .region_filter
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            })
+            .collect()
+    } else {
+        vec![ChainHop {
+            mode: input.mode.clone(),
+            node_name: input
+                .node_name
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            region_filter: input
+                .region_filter
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }]
+    };
+
+    validate_chain_hops(&normalized_hops, &config.nodes)?;
+
+    // 3. 校验鉴权参数
+    if input.auth_enabled {
+        let user = input.username.as_deref().unwrap_or("").trim();
+        let pass = input.password.as_deref().unwrap_or("");
+        if user.is_empty() || pass.is_empty() {
+            return Err("开启代理认证时，用户名和密码均不能为空".to_string());
+        }
+    }
+
+    // 4. 若启用该端口，检查本机端口是否被其他进程占用
+    if input.enabled {
+        let check = check_port_available(input.port, input.allow_lan, &owned_ports);
+        if !check.available {
+            return Err(check
+                .reason
+                .unwrap_or_else(|| format!("端口 {} 已被占用", input.port)));
+        }
+    }
+
+    let is_edit = input.id.is_some();
+    let exit_hop = normalized_hops.last().cloned().unwrap_or(ChainHop {
+        mode: PortMode::Fixed,
+        node_name: None,
+        region_filter: None,
+    });
+    let hop_count = normalized_hops.len();
+    let mapping = PortMapping {
+        id: input.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+        port: input.port,
+        name: input.name.trim().to_string(),
+        enabled: input.enabled,
+        mode: exit_hop.mode,
+        node_name: exit_hop.node_name,
+        region_filter: exit_hop.region_filter,
+        chain_hops: normalized_hops,
+        allow_lan: input.allow_lan,
+        auth_enabled: input.auth_enabled,
+        username: input
+            .username
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        password: input.password.filter(|s| !s.is_empty()),
+    };
+
+    if is_edit {
+        if let Some(slot) = config.ports.iter_mut().find(|p| p.id == mapping.id) {
+            *slot = mapping.clone();
+        } else {
+            config.ports.push(mapping.clone());
+        }
+    } else {
+        config.ports.push(mapping.clone());
+    }
+
+    // 按端口号升序排列，界面展示更整齐
+    config.ports.sort_by_key(|p| p.port);
+    state.storage.save_config(&config)?;
+    let snapshot_cfg = config.clone();
+    drop(config);
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!(
+                "{}端口映射 {}（{}，{}）",
+                if is_edit { "更新" } else { "新建" },
+                mapping.port,
+                if hop_count > 1 {
+                    format!("{} 跳链式", hop_count)
+                } else {
+                    "单跳".to_string()
+                },
+                if mapping.enabled { "已启用" } else { "已停用" }
+            ),
+        )
+        .await;
+
+    sync_kernel_after_config_change(&state, &snapshot_cfg, mapping.enabled).await?;
+    build_snapshot(&state).await
+}
+
+/// 切换单个端口的启用/停用状态并即时生效
+#[tauri::command]
+pub async fn toggle_port(
+    state: State<'_, AppState>,
+    port_id: String,
+    enabled: bool,
+) -> Result<AppSnapshot, String> {
+    let owned_ports = state.mihomo.owned_ports().await;
+    let mut config = state.config.lock().await;
+
+    let idx = config
+        .ports
+        .iter()
+        .position(|p| p.id == port_id)
+        .ok_or_else(|| "未找到指定的端口映射记录".to_string())?;
+
+    let target_port = config.ports[idx].port;
+    let allow_lan = config.ports[idx].allow_lan;
+    let hops = config.ports[idx].effective_hops();
+
+    if enabled {
+        // 启用前重新检查端口占用与整条链路出口有效性
+        let check = check_port_available(target_port, allow_lan, &owned_ports);
+        if !check.available {
+            return Err(check
+                .reason
+                .unwrap_or_else(|| format!("端口 {} 已被占用，无法开启", target_port)));
+        }
+        validate_chain_hops(&hops, &config.nodes)?;
+    }
+
+    config.ports[idx].enabled = enabled;
+    state.storage.save_config(&config)?;
+    let snapshot_cfg = config.clone();
+    drop(config);
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!(
+                "端口 {} 已{}",
+                target_port,
+                if enabled { "开启" } else { "停用" }
+            ),
+        )
+        .await;
+
+    sync_kernel_after_config_change(&state, &snapshot_cfg, enabled).await?;
+    build_snapshot(&state).await
+}
+
+/// 快捷切换某个端口中指定跳（前置中转或落地出口）的节点
+///
+/// 第 0 跳固定模式下通过 mihomo REST API 零中断热切换；切换后续落地跳时自动热重载配置生效。
+#[tauri::command]
+pub async fn switch_port_hop(
+    state: State<'_, AppState>,
+    port_id: String,
+    hop_index: usize,
+    node_name: String,
+) -> Result<AppSnapshot, String> {
+    let mut config = state.config.lock().await;
+    if !config.nodes.iter().any(|n| n.name == node_name) {
+        return Err(format!("节点「{}」不存在", node_name));
+    }
+
+    let idx = config
+        .ports
+        .iter()
+        .position(|p| p.id == port_id)
+        .ok_or_else(|| "未找到指定的端口映射记录".to_string())?;
+
+    let mut hops = config.ports[idx].effective_hops();
+    if hop_index >= hops.len() {
+        return Err("要切换的链路跳索引超出范围".to_string());
+    }
+
+    let was_hop0_fixed = hops[0].mode == PortMode::Fixed;
+    let is_chain = hops.len() > 1;
+    let is_enabled = config.ports[idx].enabled;
+    let port_num = config.ports[idx].port;
+
+    hops[hop_index] = ChainHop {
+        mode: PortMode::Fixed,
+        node_name: Some(node_name.clone()),
+        region_filter: None,
+    };
+
+    // 校验整条链路不出现同节点回环
+    validate_chain_hops(&hops, &config.nodes)?;
+
+    let exit_hop = hops.last().cloned().unwrap();
+    config.ports[idx].chain_hops = hops;
+    config.ports[idx].mode = exit_hop.mode;
+    config.ports[idx].node_name = exit_hop.node_name;
+    config.ports[idx].region_filter = exit_hop.region_filter;
+
+    state.storage.save_config(&config)?;
+    let snapshot_cfg = config.clone();
+    drop(config);
+
+    if is_enabled {
+        let status = state.mihomo.get_status().await;
+        if status.state == KernelState::Running && hop_index == 0 && was_hop0_fixed {
+            let group_name = if is_chain {
+                hop1_group_name_for_port(port_num)
+            } else {
+                group_name_for_port(port_num)
+            };
+            state
+                .mihomo
+                .switch_port_group_node(&snapshot_cfg, port_num, &group_name, &node_name)
+                .await?;
+        } else {
+            sync_kernel_after_config_change(&state, &snapshot_cfg, true).await?;
+        }
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 兼容旧版前端调用：快捷切换单跳端口节点
+#[tauri::command]
+pub async fn switch_port_node(
+    state: State<'_, AppState>,
+    port_id: String,
+    node_name: String,
+) -> Result<AppSnapshot, String> {
+    switch_port_hop(state, port_id, 0, node_name).await
+}
+
+/// 落地卡片快捷粘贴住宅 IP / 节点链接并导入节点池
+#[tauri::command]
+pub async fn quick_import_landing_node(
+    state: State<'_, AppState>,
+    raw_input: String,
+    protocol_hint: Option<String>,
+    custom_name: Option<String>,
+) -> Result<QuickImportResult, String> {
+    const QUICK_SUB_ID: &str = "quick-landing";
+    const QUICK_SUB_NAME: &str = "快捷导入落地";
+
+    let parsed_node = parse_quick_landing_node(
+        &raw_input,
+        protocol_hint.as_deref(),
+        custom_name.as_deref(),
+        QUICK_SUB_ID,
+    )?;
+
+    let (final_node_name, snapshot_cfg) = {
+        let mut config = state.config.lock().await;
+        config.nodes.push(parsed_node);
+        deduplicate_nodes(&mut config.nodes);
+        let final_name = config
+            .nodes
+            .last()
+            .map(|n| n.name.clone())
+            .ok_or_else(|| "导入落地节点失败".to_string())?;
+
+        let quick_count = config
+            .nodes
+            .iter()
+            .filter(|n| n.subscription_id == QUICK_SUB_ID)
+            .count();
+
+        if let Some(sub) = config
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == QUICK_SUB_ID)
+        {
+            sub.node_count = quick_count;
+            sub.updated_at = Some(Utc::now().timestamp());
+        } else {
+            config.subscriptions.push(Subscription {
+                id: QUICK_SUB_ID.to_string(),
+                name: QUICK_SUB_NAME.to_string(),
+                url: String::new(),
+                updated_at: Some(Utc::now().timestamp()),
+                node_count: quick_count,
+                traffic: None,
+                last_error: None,
+            });
+        }
+
+        state.storage.save_config(&config)?;
+        (final_name, config.clone())
+    };
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!("已快捷导入落地节点「{}」", final_node_name),
+        )
+        .await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
+    }
+
+    let snapshot = build_snapshot(&state).await?;
+    Ok(QuickImportResult {
+        snapshot,
+        node_name: final_node_name,
+    })
+}
+
+/// 测试指定端口的端到端真实延迟（链式端口直测整条链，单跳端口测活跃出口节点）
+#[tauri::command]
+pub async fn test_port_delay(
+    state: State<'_, AppState>,
+    port_id: String,
+) -> Result<AppSnapshot, String> {
+    let (port_num, hops, test_url, timeout_ms) = {
+        let config = state.config.lock().await;
+        let mapping = config
+            .ports
+            .iter()
+            .find(|p| p.id == port_id)
+            .ok_or_else(|| "未找到指定的端口映射记录".to_string())?;
+        if !mapping.enabled {
+            return Err("该端口已停用，请先开启后再测速".to_string());
+        }
+        (
+            mapping.port,
+            mapping.effective_hops(),
+            config.settings.speed_test_url.clone(),
+            config.settings.speed_test_timeout_ms,
+        )
+    };
+
+    if let Some(chain_proxy) = chain_exit_proxy_name(port_num, hops.len()) {
+        // 链式端口：直接测派生落地节点，得到本机 -> 前置 -> 落地的端到端延迟
+        let delay = state
+            .mihomo
+            .test_node_delay(&chain_proxy, &test_url, timeout_ms)
+            .await?;
+        state.mihomo.record_chain_delay(port_num, delay).await;
+    } else {
+        // 单跳端口：查询当前活跃节点并同步更新节点缓存
+        let stats = {
+            let cfg = state.config.lock().await.clone();
+            state.mihomo.collect_port_stats(&cfg).await
+        };
+        let target_node = stats
+            .into_iter()
+            .find(|s| s.port_id == port_id)
+            .and_then(|s| s.active_node)
+            .or_else(|| hops[0].node_name.clone())
+            .ok_or_else(|| "该端口尚未确定活跃出口节点".to_string())?;
+
+        let delay = state
+            .mihomo
+            .test_node_delay(&target_node, &test_url, timeout_ms)
+            .await?;
+        let mut config = state.config.lock().await;
+        if let Some(node) = config.nodes.iter_mut().find(|n| n.name == target_node) {
+            match delay {
+                Some(ms) => {
+                    node.delay_ms = Some(ms);
+                    node.delay_status = DelayStatus::Ok;
+                }
+                None => {
+                    node.delay_ms = None;
+                    node.delay_status = DelayStatus::Timeout;
+                }
+            }
+            let _ = state.storage.save_config(&config);
+        }
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 删除端口映射并同步内核配置
+#[tauri::command]
+pub async fn delete_port(
+    state: State<'_, AppState>,
+    port_id: String,
+) -> Result<AppSnapshot, String> {
+    let mut config = state.config.lock().await;
+    let removed = config
+        .ports
+        .iter()
+        .position(|p| p.id == port_id)
+        .map(|idx| config.ports.remove(idx))
+        .ok_or_else(|| "未找到要删除的端口映射".to_string())?;
+
+    state.storage.save_config(&config)?;
+    let snapshot_cfg = config.clone();
+    drop(config);
+
+    state
+        .mihomo
+        .push_log("info", "app", format!("已删除端口映射 {}", removed.port))
+        .await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(&snapshot_cfg).await?;
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 添加或更新远程机场订阅链接
+#[tauri::command]
+pub async fn add_subscription(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    url: String,
+) -> Result<AppSnapshot, String> {
+    let trimmed_url = url.trim().to_string();
+    let sub_id = Uuid::new_v4().to_string();
+
+    state
+        .mihomo
+        .push_log("info", "app", format!("正在拉取订阅：{}", trimmed_url))
+        .await;
+
+    let fetched = fetch_subscription(&trimmed_url, &sub_id).await?;
+    let display_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(fetched.suggested_name)
+        .unwrap_or_else(|| derive_name_from_url(&trimmed_url));
+
+    let node_count = fetched.nodes.len();
+    let subscription = Subscription {
+        id: sub_id.clone(),
+        name: display_name.clone(),
+        url: trimmed_url,
+        updated_at: Some(Utc::now().timestamp()),
+        node_count,
+        traffic: fetched.traffic,
+        last_error: None,
+    };
+
+    let snapshot_cfg = {
+        let mut config = state.config.lock().await;
+        config.subscriptions.push(subscription);
+        config.nodes.extend(fetched.nodes);
+        deduplicate_nodes(&mut config.nodes);
+        state.storage.save_config(&config)?;
+        config.clone()
+    };
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!("订阅「{}」导入成功，共解析 {} 个节点", display_name, node_count),
+        )
+        .await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
+    } else if snapshot_cfg.settings.auto_start_kernel {
+        let _ = state.mihomo.start(&snapshot_cfg).await;
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 刷新已有远程订阅的节点和流量到期信息
+#[tauri::command]
+pub async fn refresh_subscription(
+    state: State<'_, AppState>,
+    subscription_id: String,
+) -> Result<AppSnapshot, String> {
+    let (sub_name, sub_url) = {
+        let config = state.config.lock().await;
+        let sub = config
+            .subscriptions
+            .iter()
+            .find(|s| s.id == subscription_id)
+            .ok_or_else(|| "未找到指定的订阅".to_string())?;
+        if sub.url.trim().is_empty() {
+            return Err("手动导入的节点组不支持远程刷新".to_string());
+        }
+        (sub.name.clone(), sub.url.clone())
+    };
+
+    state
+        .mihomo
+        .push_log("info", "app", format!("正在刷新订阅「{}」...", sub_name))
+        .await;
+
+    match fetch_subscription(&sub_url, &subscription_id).await {
+        Ok(fetched) => {
+            let new_count = fetched.nodes.len();
+            let snapshot_cfg = {
+                let mut config = state.config.lock().await;
+
+                // 保留已有节点的延迟缓存，避免刷新后延迟全部清空
+                let old_delays: HashMap<String, (Option<u32>, DelayStatus)> = config
+                    .nodes
+                    .iter()
+                    .filter(|n| n.subscription_id == subscription_id)
+                    .map(|n| (n.name.clone(), (n.delay_ms, n.delay_status.clone())))
+                    .collect();
+
+                let mut incoming = fetched.nodes;
+                for node in &mut incoming {
+                    if let Some((ms, st)) = old_delays.get(&node.name) {
+                        node.delay_ms = *ms;
+                        node.delay_status = st.clone();
+                    }
+                }
+
+                config.nodes.retain(|n| n.subscription_id != subscription_id);
+                config.nodes.extend(incoming);
+                deduplicate_nodes(&mut config.nodes);
+
+                if let Some(sub) = config
+                    .subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == subscription_id)
+                {
+                    sub.updated_at = Some(Utc::now().timestamp());
+                    sub.node_count = new_count;
+                    if fetched.traffic.is_some() {
+                        sub.traffic = fetched.traffic;
+                    }
+                    sub.last_error = None;
+                }
+
+                state.storage.save_config(&config)?;
+                config.clone()
+            };
+
+            state
+                .mihomo
+                .push_log(
+                    "info",
+                    "app",
+                    format!("订阅「{}」刷新成功，共 {} 个节点", sub_name, new_count),
+                )
+                .await;
+
+            let status = state.mihomo.get_status().await;
+            if status.state == KernelState::Running {
+                let _ = state.mihomo.reload_config(&snapshot_cfg).await;
+            }
+
+            build_snapshot(&state).await
+        }
+        Err(err) => {
+            {
+                let mut config = state.config.lock().await;
+                if let Some(sub) = config
+                    .subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == subscription_id)
+                {
+                    sub.last_error = Some(err.clone());
+                }
+                let _ = state.storage.save_config(&config);
+            }
+            state
+                .mihomo
+                .push_log(
+                    "error",
+                    "app",
+                    format!("刷新订阅「{}」失败：{}", sub_name, err),
+                )
+                .await;
+            Err(err)
+        }
+    }
+}
+
+/// 手动导入 Clash YAML 或节点分享链接（适用于自建节点或本地配置）
+#[tauri::command]
+pub async fn import_manual_nodes(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    content: String,
+) -> Result<AppSnapshot, String> {
+    let sub_id = Uuid::new_v4().to_string();
+    let parsed = parse_nodes_from_content(&content, &sub_id)?;
+    if parsed.is_empty() {
+        return Err("未能从粘贴内容中识别出有效代理节点".to_string());
+    }
+
+    let display_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "手动导入节点".to_string());
+    let count = parsed.len();
+
+    let snapshot_cfg = {
+        let mut config = state.config.lock().await;
+        config.subscriptions.push(Subscription {
+            id: sub_id,
+            name: display_name.clone(),
+            url: String::new(),
+            updated_at: Some(Utc::now().timestamp()),
+            node_count: count,
+            traffic: None,
+            last_error: None,
+        });
+        config.nodes.extend(parsed);
+        deduplicate_nodes(&mut config.nodes);
+        state.storage.save_config(&config)?;
+        config.clone()
+    };
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!("手动导入「{}」成功，共 {} 个节点", display_name, count),
+        )
+        .await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
+    } else if snapshot_cfg.settings.auto_start_kernel {
+        let _ = state.mihomo.start(&snapshot_cfg).await;
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 删除订阅及其包含的所有节点
+#[tauri::command]
+pub async fn delete_subscription(
+    state: State<'_, AppState>,
+    subscription_id: String,
+) -> Result<AppSnapshot, String> {
+    let (removed_name, snapshot_cfg) = {
+        let mut config = state.config.lock().await;
+        let sub_name = config
+            .subscriptions
+            .iter()
+            .find(|s| s.id == subscription_id)
+            .map(|s| s.name.clone())
+            .ok_or_else(|| "未找到要删除的订阅".to_string())?;
+
+        config.subscriptions.retain(|s| s.id != subscription_id);
+        config.nodes.retain(|n| n.subscription_id != subscription_id);
+
+        // 若任意启用端口（含链式代理任一跳）依赖的节点已被删除，自动停用避免内核重载报错
+        let remaining_nodes = config.nodes.clone();
+        for port in &mut config.ports {
+            if port.enabled {
+                let hops = port.effective_hops();
+                if validate_chain_hops(&hops, &remaining_nodes).is_err() {
+                    port.enabled = false;
+                }
+            }
+        }
+
+        state.storage.save_config(&config)?;
+        (sub_name, config.clone())
+    };
+
+    state
+        .mihomo
+        .push_log("info", "app", format!("已删除订阅「{}」", removed_name))
+        .await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 测试单个节点的实时延迟并更新缓存
+#[tauri::command]
+pub async fn test_node_delay(
+    state: State<'_, AppState>,
+    node_name: String,
+) -> Result<ProxyNode, String> {
+    let (test_url, timeout_ms) = {
+        let config = state.config.lock().await;
+        (
+            config.settings.speed_test_url.clone(),
+            config.settings.speed_test_timeout_ms,
+        )
+    };
+
+    let delay = state
+        .mihomo
+        .test_node_delay(&node_name, &test_url, timeout_ms)
+        .await?;
+
+    let mut config = state.config.lock().await;
+    let node = config
+        .nodes
+        .iter_mut()
+        .find(|n| n.name == node_name)
+        .ok_or_else(|| format!("节点「{}」不存在", node_name))?;
+
+    match delay {
+        Some(ms) => {
+            node.delay_ms = Some(ms);
+            node.delay_status = DelayStatus::Ok;
+        }
+        None => {
+            node.delay_ms = None;
+            node.delay_status = DelayStatus::Timeout;
+        }
+    }
+    let updated = node.clone();
+    state.storage.save_config(&config)?;
+    Ok(updated)
+}
+
+/// 并发测试全部节点的延迟
+#[tauri::command]
+pub async fn test_all_nodes_delay(state: State<'_, AppState>) -> Result<Vec<ProxyNode>, String> {
+    let (node_names, test_url, timeout_ms) = {
+        let config = state.config.lock().await;
+        (
+            config.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
+            config.settings.speed_test_url.clone(),
+            config.settings.speed_test_timeout_ms,
+        )
+    };
+
+    if node_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!("开始批量测速，共 {} 个节点...", node_names.len()),
+        )
+        .await;
+
+    let results = state
+        .mihomo
+        .test_nodes_delay_batch(node_names, test_url, timeout_ms)
+        .await?;
+
+    let mut ok_count = 0usize;
+    let updated_nodes = {
+        let mut config = state.config.lock().await;
+        for node in &mut config.nodes {
+            if let Some(delay_opt) = results.get(&node.name) {
+                match delay_opt {
+                    Some(ms) => {
+                        node.delay_ms = Some(*ms);
+                        node.delay_status = DelayStatus::Ok;
+                        ok_count += 1;
+                    }
+                    None => {
+                        node.delay_ms = None;
+                        node.delay_status = DelayStatus::Timeout;
+                    }
+                }
+            }
+        }
+        state.storage.save_config(&config)?;
+        config.nodes.clone()
+    };
+
+    state
+        .mihomo
+        .push_log(
+            "info",
+            "app",
+            format!("批量测速完成：{} / {} 个节点可达", ok_count, updated_nodes.len()),
+        )
+        .await;
+
+    Ok(updated_nodes)
+}
+
+/// 获取各端口的实时网速、延迟与活跃节点状态
+#[tauri::command]
+pub async fn get_port_stats(state: State<'_, AppState>) -> Result<Vec<PortRuntimeStats>, String> {
+    let config = state.config.lock().await.clone();
+    Ok(state.mihomo.collect_port_stats(&config).await)
+}
+
+/// 启动内核
+#[tauri::command]
+pub async fn start_kernel(state: State<'_, AppState>) -> Result<KernelStatus, String> {
+    let config = state.config.lock().await.clone();
+    state.mihomo.start(&config).await
+}
+
+/// 停止内核
+#[tauri::command]
+pub async fn stop_kernel(state: State<'_, AppState>) -> Result<KernelStatus, String> {
+    state.mihomo.stop().await;
+    Ok(state.mihomo.get_status().await)
+}
+
+/// 重启内核
+#[tauri::command]
+pub async fn restart_kernel(state: State<'_, AppState>) -> Result<KernelStatus, String> {
+    let config = state.config.lock().await.clone();
+    state.mihomo.start(&config).await
+}
+
+/// 检测 mihomo 可执行文件路径与版本信息
+#[tauri::command]
+pub async fn probe_mihomo_binary(
+    state: State<'_, AppState>,
+    custom_path: Option<String>,
+) -> Result<(String, String), String> {
+    state.mihomo.probe_binary(custom_path.as_deref()).await
+}
+
+/// 获取全部内存日志
+#[tauri::command]
+pub async fn get_logs(state: State<'_, AppState>) -> Result<Vec<LogEntry>, String> {
+    Ok(state.mihomo.get_logs().await)
+}
+
+/// 清空日志
+#[tauri::command]
+pub async fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
+    state.mihomo.clear_logs().await;
+    Ok(())
+}
+
+/// 获取本机可用的 IPv4 网络接口列表（供选择物理出站网卡）
+#[tauri::command]
+pub async fn list_network_interfaces() -> Result<Vec<NetworkInterfaceInfo>, String> {
+    Ok(detect_interfaces())
+}
+
+/// 更新应用全局设置
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSnapshot, String> {
+    let (need_restart, need_reload, snapshot_cfg) = {
+        let mut config = state.config.lock().await;
+        let path_changed = config.settings.mihomo_path != settings.mihomo_path;
+        let test_changed = config.settings.speed_test_url != settings.speed_test_url
+            || config.settings.auto_test_interval_sec != settings.auto_test_interval_sec
+            || config.settings.outbound_interface != settings.outbound_interface
+            || config.settings.enable_udp != settings.enable_udp;
+        config.settings = settings;
+        state.storage.save_config(&config)?;
+        (path_changed, test_changed, config.clone())
+    };
+
+    state.mihomo.push_log("info", "app", "已保存应用设置").await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        if need_restart {
+            let _ = state.mihomo.start(&snapshot_cfg).await?;
+        } else if need_reload {
+            let _ = state.mihomo.reload_config(&snapshot_cfg).await?;
+        }
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 在系统文件管理器中打开数据目录
+#[tauri::command]
+pub async fn open_data_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    app.opener()
+        .open_path(dir, None::<&str>)
+        .map_err(|e| format!("打开数据目录失败：{}", e))
+}
+
+/// 辅助：组装完整前端快照
+async fn build_snapshot(state: &AppState) -> Result<AppSnapshot, String> {
+    let config = state.config.lock().await.clone();
+    let kernel = state.mihomo.get_status().await;
+    let port_stats = state.mihomo.collect_port_stats(&config).await;
+    let data_dir = state.storage.data_dir().to_string_lossy().to_string();
+    Ok(AppSnapshot {
+        config,
+        kernel,
+        port_stats,
+        data_dir,
+    })
+}
+
+/// 辅助：在端口配置变化后同步 mihomo 内核（运行中则热重载，未运行且启用端口时尝试自动拉起）
+async fn sync_kernel_after_config_change(
+    state: &AppState,
+    config: &AppConfig,
+    port_enabled: bool,
+) -> Result<(), String> {
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(config).await?;
+    } else if port_enabled {
+        let _ = state.mihomo.start(config).await?;
+    }
+    Ok(())
+}
+
+/// 辅助：从订阅 URL 推导默认展示名称
+fn derive_name_from_url(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_else(|| "机场订阅".to_string())
+}

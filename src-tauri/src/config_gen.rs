@@ -1,0 +1,844 @@
+use std::collections::{HashMap, HashSet};
+
+use serde_yaml::{Mapping, Value as YamlValue};
+
+use crate::models::{AppConfig, ChainHop, PortMapping, PortMode, ProxyNode};
+
+/// 允许的最大链式跳数（前置中转 -> 中转 -> 最终落地）
+pub const MAX_CHAIN_HOPS: usize = 3;
+
+/// 生成指定端口对应的 mihomo listener 名称（也是 `/connections` 中的 `inboundName`）
+pub fn listener_name_for_port(port: u16) -> String {
+    format!("port-{}", port)
+}
+
+/// 生成指定端口对应的 mihomo 最终出口策略组名称
+pub fn group_name_for_port(port: u16) -> String {
+    format!("grp-port-{}", port)
+}
+
+/// 链式代理第 1 跳（前置中转）的策略组名称
+pub fn hop1_group_name_for_port(port: u16) -> String {
+    format!("grp-port-{}-hop1", port)
+}
+
+/// 链式代理第 `hop_index + 1` 跳（`hop_index >= 1`）的派生代理副本名称
+pub fn chain_proxy_name(port: u16, hop_index: usize) -> String {
+    format!("__chain-{}-hop{}", port, hop_index + 1)
+}
+
+/// 若端口为多跳链式代理，返回最终落地派生代理名称（用于端到端链式测速）
+pub fn chain_exit_proxy_name(port: u16, hop_count: usize) -> Option<String> {
+    if hop_count >= 2 {
+        Some(chain_proxy_name(port, hop_count - 1))
+    } else {
+        None
+    }
+}
+
+/// 校验端口链路配置是否合法（跳数、节点存在性、防循环引用、自动筛选非空）
+pub fn validate_chain_hops(hops: &[ChainHop], nodes: &[ProxyNode]) -> Result<(), String> {
+    if hops.is_empty() {
+        return Err("端口至少需要配置 1 个出口节点".to_string());
+    }
+    if hops.len() > MAX_CHAIN_HOPS {
+        return Err(format!("链式代理最多支持 {} 跳", MAX_CHAIN_HOPS));
+    }
+
+    let valid_names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    let mut used_fixed: HashSet<String> = HashSet::new();
+
+    // 先收集后续中转/落地跳（下标 1..n），保证它们全部是有效且不重复的固定节点
+    for (idx, hop) in hops.iter().enumerate().skip(1) {
+        if hop.mode != PortMode::Fixed {
+            return Err(format!("第 {} 跳必须为固定节点", idx + 1));
+        }
+        let target = hop
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("第 {} 跳尚未选择节点", idx + 1))?;
+        if !valid_names.contains(target) {
+            return Err(format!("第 {} 跳选中的节点「{}」不存在", idx + 1, target));
+        }
+        if !used_fixed.insert(target.to_string()) {
+            return Err(format!(
+                "同一条链路不能重复选择节点「{}」（会形成循环代理）",
+                target
+            ));
+        }
+    }
+
+    // 再校验第 0 跳（单跳出口或链式前置中转）
+    let first = &hops[0];
+    match first.mode {
+        PortMode::Fixed => {
+            let target = first
+                .node_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    if hops.len() > 1 {
+                        "第 1 跳（前置中转）必须选择一个节点".to_string()
+                    } else {
+                        "固定节点模式下必须选择一个出口节点".to_string()
+                    }
+                })?;
+            if !valid_names.contains(target) {
+                return Err(format!("选中的节点「{}」不存在，请先添加或刷新订阅", target));
+            }
+            if !used_fixed.insert(target.to_string()) {
+                return Err(format!(
+                    "前置中转与落地节点不能同为「{}」（会形成循环代理）",
+                    target
+                ));
+            }
+        }
+        PortMode::AutoFastest => {
+            let candidates: Vec<String> =
+                resolve_auto_candidates(nodes, first.region_filter.as_deref())
+                    .into_iter()
+                    .filter(|n| !used_fixed.contains(n))
+                    .collect();
+            if candidates.is_empty() {
+                let region_desc = first
+                    .region_filter
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("全部");
+                return Err(format!(
+                    "地区筛选「{}」下没有匹配到可用的前置节点（已自动排除下游落地节点）",
+                    region_desc
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 根据地区筛选关键词判断节点是否匹配
+///
+/// 支持中文常用地区名自动扩展常见英文/国家代码/旗帜匹配，
+/// 也支持用户输入自定义关键词（大小写不敏感）。
+pub fn match_region_filter(node_name: &str, region_filter: Option<&str>) -> bool {
+    let filter = match region_filter {
+        Some(f) if !f.trim().is_empty() && f.trim() != "全部" => f.trim(),
+        _ => return true,
+    };
+
+    let upper = node_name.to_ascii_uppercase();
+    let presets: &[(&str, &[&str])] = &[
+        (
+            "香港",
+            &["香港", "HK", "HONG KONG", "HONGKONG", "🇭🇰"],
+        ),
+        (
+            "日本",
+            &["日本", "JP", "JAPAN", "TOKYO", "OSAKA", "东京", "大阪", "🇯🇵"],
+        ),
+        (
+            "美国",
+            &[
+                "美国",
+                "US",
+                "USA",
+                "UNITED STATES",
+                "LOS ANGELES",
+                "SAN JOSE",
+                "SEATTLE",
+                "SILICON",
+                "NEW YORK",
+                "DALLAS",
+                "CHICAGO",
+                "洛杉矶",
+                "圣何塞",
+                "西雅图",
+                "纽约",
+                "🇺🇸",
+            ],
+        ),
+        (
+            "新加坡",
+            &["新加坡", "狮城", "SG", "SINGAPORE", "🇸🇬"],
+        ),
+        (
+            "台湾",
+            &["台湾", "TW", "TAIWAN", "TAIPEI", "台北", "🇹🇼"],
+        ),
+        (
+            "英国",
+            &["英国", "UK", "GB", "LONDON", "BRITAIN", "伦敦", "🇬🇧"],
+        ),
+        (
+            "韩国",
+            &["韩国", "KR", "KOREA", "SEOUL", "首尔", "🇰🇷"],
+        ),
+        (
+            "德国",
+            &["德国", "DE", "GERMANY", "FRANKFURT", "法兰克福", "🇩🇪"],
+        ),
+    ];
+
+    for (region, keywords) in presets {
+        if *region == filter {
+            return keywords.iter().any(|kw| {
+                if kw.is_ascii() {
+                    contains_ascii_token(&upper, kw)
+                } else {
+                    node_name.contains(kw)
+                }
+            });
+        }
+    }
+
+    // 自定义关键词：支持用 `|` 分隔多个关键词
+    filter.split('|').any(|part| {
+        let p = part.trim();
+        !p.is_empty() && node_name.to_lowercase().contains(&p.to_lowercase())
+    })
+}
+
+/// 检查节点名中是否包含 ASCII 关键词（对 2 字符国家码做词边界判断，减少误匹配）
+fn contains_ascii_token(upper_name: &str, keyword: &str) -> bool {
+    if keyword.len() > 2 {
+        return upper_name.contains(keyword);
+    }
+    let bytes = upper_name.as_bytes();
+    let kw_bytes = keyword.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = upper_name[start..].find(keyword) {
+        let abs_pos = start + pos;
+        let left_ok = abs_pos == 0 || !bytes[abs_pos - 1].is_ascii_alphabetic();
+        let right_idx = abs_pos + kw_bytes.len();
+        let right_ok = right_idx >= bytes.len() || !bytes[right_idx].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs_pos + 1;
+    }
+    false
+}
+
+/// 筛选出某个“自动选最快”端口可用的候选节点名称列表
+pub fn resolve_auto_candidates(nodes: &[ProxyNode], region_filter: Option<&str>) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| match_region_filter(&n.name, region_filter))
+        .map(|n| n.name.clone())
+        .collect()
+}
+
+/// 配置生成结果：包含 YAML 字符串和真正生效的监听端口列表
+#[derive(Debug, Clone)]
+pub struct GeneratedMihomoConfig {
+    pub yaml: String,
+    /// 本次配置中实际创建的监听端口号列表
+    pub active_ports: Vec<u16>,
+    /// 跳过未生效的端口及原因（用于中文日志提示）
+    pub warnings: Vec<String>,
+}
+
+/// 根据应用配置生成 mihomo 运行时 YAML 配置
+///
+/// 核心原则：
+/// 1. 不配置全局 `port` / `mixed-port` / `tun`，不修改系统代理；
+/// 2. 每个启用端口生成独立的 `mixed` listener（同时支持 HTTP 与 SOCKS5）及专属策略组；
+/// 3. 固定节点模式使用 `select` 策略组（目标节点排首位且不含 DIRECT），
+///    节点故障即断开绝不偷偷换出口，同时支持通过 REST API 热切换节点；
+/// 4. 自动选最快模式使用 `url-test` 策略组，按地区筛选候选节点并自动选择最低延迟节点；
+/// 5. 端口内完全不分流，进入该端口的所有流量直接绑定出口策略组。
+pub fn generate_runtime_yaml(
+    config: &AppConfig,
+    controller_addr: &str,
+    secret: &str,
+) -> Result<GeneratedMihomoConfig, String> {
+    let mut root = Mapping::new();
+    root.insert(y_str("mode"), y_str("rule"));
+    root.insert(y_str("allow-lan"), YamlValue::Bool(false));
+    root.insert(y_str("log-level"), y_str("info"));
+    // 显式关闭 TUN 虚拟网卡，确保绝不接管系统路由
+    let mut tun_cfg = Mapping::new();
+    tun_cfg.insert(y_str("enable"), YamlValue::Bool(false));
+    root.insert(y_str("tun"), YamlValue::Mapping(tun_cfg));
+    root.insert(y_str("external-controller"), y_str(controller_addr));
+    root.insert(y_str("secret"), y_str(secret));
+    root.insert(y_str("unified-delay"), YamlValue::Bool(true));
+    root.insert(y_str("tcp-concurrent"), YamlValue::Bool(true));
+    root.insert(y_str("find-process-mode"), y_str("off"));
+
+    let enable_udp = config.settings.enable_udp;
+    let outbound_interface = config
+        .settings
+        .outbound_interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. 转换全部基础代理节点（若设置了物理出站网卡 en0，仅绑定在基础直出节点上）
+    let mut proxies_seq: Vec<YamlValue> = Vec::with_capacity(config.nodes.len());
+    let mut valid_node_names: HashSet<String> = HashSet::with_capacity(config.nodes.len());
+    let mut ordered_node_names: Vec<String> = Vec::with_capacity(config.nodes.len());
+    let mut node_map: HashMap<&str, &ProxyNode> = HashMap::with_capacity(config.nodes.len());
+
+    for node in &config.nodes {
+        let mut raw = node.raw_config.clone();
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert(
+                "name".to_string(),
+                serde_json::Value::String(node.name.clone()),
+            );
+            // 按全局设置显式控制节点 UDP 转发（默认关闭）
+            obj.insert("udp".to_string(), serde_json::Value::Bool(enable_udp));
+            // 若指定了物理出站网卡（如 en0），绑定到节点出站以绕开本机其他全局 VPN
+            if let Some(iface) = outbound_interface {
+                obj.insert(
+                    "interface-name".to_string(),
+                    serde_json::Value::String(iface.to_string()),
+                );
+            }
+        }
+        if let Ok(yaml_node) = serde_yaml::to_value(&raw) {
+            proxies_seq.push(yaml_node);
+            valid_node_names.insert(node.name.clone());
+            ordered_node_names.push(node.name.clone());
+            node_map.insert(node.name.as_str(), node);
+        }
+    }
+
+    // 2. 为每个启用端口生成专属策略组、链式派生节点（如有）与 listener
+    let mut groups_seq: Vec<YamlValue> = Vec::new();
+    let mut listeners_seq: Vec<YamlValue> = Vec::new();
+    let mut active_ports: Vec<u16> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for mapping in &config.ports {
+        if !mapping.enabled {
+            continue;
+        }
+
+        let hops = mapping.effective_hops();
+        if let Err(err) = validate_chain_hops(&hops, &config.nodes) {
+            warnings.push(format!("端口 {} 配置无效（{}），已跳过监听", mapping.port, err));
+            continue;
+        }
+
+        let group_name = group_name_for_port(mapping.port);
+
+        if hops.len() == 1 {
+            // 单跳直出：保持简洁的单策略组结构
+            let hop0 = &hops[0];
+            let group_value = match build_hop_group(
+                mapping.port,
+                &group_name,
+                hop0,
+                &config.nodes,
+                &valid_node_names,
+                &ordered_node_names,
+                &HashSet::new(),
+                &config.settings.speed_test_url,
+                config.settings.auto_test_interval_sec,
+            ) {
+                Ok(g) => g,
+                Err(warn) => {
+                    warnings.push(warn);
+                    continue;
+                }
+            };
+            groups_seq.push(group_value);
+        } else {
+            // 多跳链式代理（2-3 跳）：第 1 跳为前置组，后续各跳派生专属 dialer-proxy 代理副本
+            let downstream_names: HashSet<String> = hops
+                .iter()
+                .skip(1)
+                .filter_map(|h| h.node_name.as_deref().map(|s| s.trim().to_string()))
+                .collect();
+
+            let hop1_group_name = hop1_group_name_for_port(mapping.port);
+            let hop1_group = match build_hop_group(
+                mapping.port,
+                &hop1_group_name,
+                &hops[0],
+                &config.nodes,
+                &valid_node_names,
+                &ordered_node_names,
+                &downstream_names,
+                &config.settings.speed_test_url,
+                config.settings.auto_test_interval_sec,
+            ) {
+                Ok(g) => g,
+                Err(warn) => {
+                    warnings.push(warn);
+                    continue;
+                }
+            };
+
+            let mut derived_proxies: Vec<YamlValue> = Vec::with_capacity(hops.len() - 1);
+            let mut prev_dialer = hop1_group_name.clone();
+            let mut chain_failed = false;
+
+            for (hop_idx, hop) in hops.iter().enumerate().skip(1) {
+                let target_name = hop.node_name.as_deref().map(str::trim).unwrap_or("");
+                let Some(base_node) = node_map.get(target_name) else {
+                    warnings.push(format!(
+                        "端口 {} 第 {} 跳节点「{}」不存在，已跳过监听",
+                        mapping.port,
+                        hop_idx + 1,
+                        target_name
+                    ));
+                    chain_failed = true;
+                    break;
+                };
+
+                let clone_name = chain_proxy_name(mapping.port, hop_idx);
+                let mut raw = base_node.raw_config.clone();
+                if let Some(obj) = raw.as_object_mut() {
+                    obj.insert("name".to_string(), serde_json::Value::String(clone_name.clone()));
+                    obj.insert("udp".to_string(), serde_json::Value::Bool(enable_udp));
+                    // 关键：通过 dialer-proxy 出站的后续跳不可带 interface-name，防止与前置通道冲突
+                    obj.remove("interface-name");
+                    obj.insert(
+                        "dialer-proxy".to_string(),
+                        serde_json::Value::String(prev_dialer.clone()),
+                    );
+                }
+
+                match serde_yaml::to_value(&raw) {
+                    Ok(yaml_node) => {
+                        derived_proxies.push(yaml_node);
+                        prev_dialer = clone_name;
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "端口 {} 序列化第 {} 跳节点失败：{}",
+                            mapping.port,
+                            hop_idx + 1,
+                            e
+                        ));
+                        chain_failed = true;
+                        break;
+                    }
+                }
+            }
+
+            if chain_failed {
+                continue;
+            }
+
+            // 最终出口策略组锁定指向链路最后一跳（不含 DIRECT，断线不漏流）
+            let mut final_group = Mapping::new();
+            final_group.insert(y_str("name"), y_str(&group_name));
+            final_group.insert(y_str("type"), y_str("select"));
+            final_group.insert(
+                y_str("proxies"),
+                YamlValue::Sequence(vec![y_str(&prev_dialer)]),
+            );
+
+            proxies_seq.extend(derived_proxies);
+            groups_seq.push(hop1_group);
+            groups_seq.push(YamlValue::Mapping(final_group));
+        }
+
+        let listener_value = build_port_listener(mapping, &group_name, enable_udp);
+        listeners_seq.push(listener_value);
+        active_ports.push(mapping.port);
+    }
+
+    root.insert(y_str("proxies"), YamlValue::Sequence(proxies_seq));
+    root.insert(y_str("proxy-groups"), YamlValue::Sequence(groups_seq));
+    root.insert(y_str("listeners"), YamlValue::Sequence(listeners_seq));
+    root.insert(
+        y_str("rules"),
+        YamlValue::Sequence(vec![y_str("MATCH,REJECT")]),
+    );
+
+    let yaml = serde_yaml::to_string(&YamlValue::Mapping(root))
+        .map_err(|e| format!("序列化 mihomo 运行时配置失败：{}", e))?;
+
+    Ok(GeneratedMihomoConfig {
+        yaml,
+        active_ports,
+        warnings,
+    })
+}
+
+/// 构建单跳或链式第 1 跳对应的策略组（支持排除下游节点以防止循环引用）
+#[allow(clippy::too_many_arguments)]
+fn build_hop_group(
+    port: u16,
+    group_name: &str,
+    hop: &ChainHop,
+    nodes: &[ProxyNode],
+    valid_node_names: &HashSet<String>,
+    ordered_node_names: &[String],
+    excluded_nodes: &HashSet<String>,
+    test_url: &str,
+    interval_sec: u32,
+) -> Result<YamlValue, String> {
+    let mut group = Mapping::new();
+    group.insert(y_str("name"), y_str(group_name));
+
+    match hop.mode {
+        PortMode::Fixed => {
+            let target = hop
+                .node_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("端口 {} 未指定固定节点，已跳过监听", port))?;
+
+            if !valid_node_names.contains(target) {
+                return Err(format!(
+                    "端口 {} 绑定的节点「{}」在当前订阅中不存在，已跳过监听",
+                    port, target
+                ));
+            }
+
+            // 将当前绑定节点置于首位（启动即默认生效），其余合法候选附后以支持 API 零重载热切换
+            let mut proxies: Vec<YamlValue> = Vec::with_capacity(ordered_node_names.len());
+            proxies.push(y_str(target));
+            for name in ordered_node_names {
+                if name != target && !excluded_nodes.contains(name) {
+                    proxies.push(y_str(name));
+                }
+            }
+
+            group.insert(y_str("type"), y_str("select"));
+            group.insert(y_str("proxies"), YamlValue::Sequence(proxies));
+        }
+        PortMode::AutoFastest => {
+            let candidates: Vec<String> =
+                resolve_auto_candidates(nodes, hop.region_filter.as_deref())
+                    .into_iter()
+                    .filter(|n| !excluded_nodes.contains(n))
+                    .collect();
+            if candidates.is_empty() {
+                let region_label = hop
+                    .region_filter
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("全部");
+                return Err(format!(
+                    "端口 {}（自动选最快 · {}）未匹配到任何可用节点，已跳过监听",
+                    port, region_label
+                ));
+            }
+
+            let proxies: Vec<YamlValue> = candidates.into_iter().map(|n| y_str(&n)).collect();
+            group.insert(y_str("type"), y_str("url-test"));
+            group.insert(y_str("url"), y_str(test_url));
+            group.insert(
+                y_str("interval"),
+                YamlValue::Number(serde_yaml::Number::from(interval_sec.max(30))),
+            );
+            group.insert(
+                y_str("tolerance"),
+                YamlValue::Number(serde_yaml::Number::from(50)),
+            );
+            group.insert(y_str("lazy"), YamlValue::Bool(false));
+            group.insert(y_str("proxies"), YamlValue::Sequence(proxies));
+        }
+    }
+
+    Ok(YamlValue::Mapping(group))
+}
+
+/// 构建单个端口对应的 mihomo mixed listener
+fn build_port_listener(mapping: &PortMapping, group_name: &str, enable_udp: bool) -> YamlValue {
+    let mut listener = Mapping::new();
+    listener.insert(y_str("name"), y_str(&listener_name_for_port(mapping.port)));
+    listener.insert(y_str("type"), y_str("mixed"));
+    listener.insert(
+        y_str("port"),
+        YamlValue::Number(serde_yaml::Number::from(mapping.port)),
+    );
+    listener.insert(
+        y_str("listen"),
+        y_str(if mapping.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }),
+    );
+    listener.insert(y_str("udp"), YamlValue::Bool(enable_udp));
+    listener.insert(y_str("proxy"), y_str(group_name));
+
+    if mapping.auth_enabled {
+        let user = mapping.username.as_deref().unwrap_or("").trim();
+        let pass = mapping.password.as_deref().unwrap_or("");
+        if !user.is_empty() {
+            let mut auth_entry = Mapping::new();
+            auth_entry.insert(y_str("username"), y_str(user));
+            auth_entry.insert(y_str("password"), y_str(pass));
+            listener.insert(
+                y_str("users"),
+                YamlValue::Sequence(vec![YamlValue::Mapping(auth_entry)]),
+            );
+        }
+    }
+
+    YamlValue::Mapping(listener)
+}
+
+fn y_str(s: &str) -> YamlValue {
+    YamlValue::String(s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AppSettings, DelayStatus};
+    use serde_json::json;
+
+    fn sample_nodes() -> Vec<ProxyNode> {
+        vec![
+            ProxyNode {
+                name: "美国 洛杉矶 01".to_string(),
+                protocol: "socks5".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: 10801,
+                subscription_id: "sub-1".to_string(),
+                raw_config: json!({
+                    "name": "美国 洛杉矶 01",
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": 10801
+                }),
+                delay_ms: None,
+                delay_status: DelayStatus::Untested,
+            },
+            ProxyNode {
+                name: "日本 东京 03".to_string(),
+                protocol: "socks5".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: 10802,
+                subscription_id: "sub-1".to_string(),
+                raw_config: json!({
+                    "name": "日本 东京 03",
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": 10802
+                }),
+                delay_ms: None,
+                delay_status: DelayStatus::Untested,
+            },
+            ProxyNode {
+                name: "US San Jose 02".to_string(),
+                protocol: "socks5".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: 10803,
+                subscription_id: "sub-1".to_string(),
+                raw_config: json!({
+                    "name": "US San Jose 02",
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": 10803
+                }),
+                delay_ms: None,
+                delay_status: DelayStatus::Untested,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_region_matching() {
+        assert!(match_region_filter("美国 洛杉矶 01", Some("美国")));
+        assert!(match_region_filter("US San Jose 02", Some("美国")));
+        assert!(!match_region_filter("日本 东京 03", Some("美国")));
+        assert!(!match_region_filter("Australia 01", Some("美国"))); // 避免 AUS 误匹配 US
+        assert!(match_region_filter("日本 东京 03", Some("日本")));
+        assert!(match_region_filter("日本 东京 03", None));
+    }
+
+    #[test]
+    fn test_generate_runtime_yaml_fixed_and_auto() {
+        let cfg = AppConfig {
+            nodes: sample_nodes(),
+            subscriptions: vec![],
+            settings: AppSettings::default(),
+            ports: vec![
+                PortMapping {
+                    id: "p1".into(),
+                    port: 8888,
+                    name: "主力".into(),
+                    enabled: true,
+                    mode: PortMode::Fixed,
+                    node_name: Some("日本 东京 03".into()),
+                    region_filter: None,
+                    chain_hops: vec![],
+                    allow_lan: false,
+                    auth_enabled: false,
+                    username: None,
+                    password: None,
+                },
+                PortMapping {
+                    id: "p2".into(),
+                    port: 9000,
+                    name: "美区自动".into(),
+                    enabled: true,
+                    mode: PortMode::AutoFastest,
+                    node_name: None,
+                    region_filter: Some("美国".into()),
+                    chain_hops: vec![],
+                    allow_lan: true,
+                    auth_enabled: true,
+                    username: Some("demo".into()),
+                    password: Some("123456".into()),
+                },
+                PortMapping {
+                    id: "p3".into(),
+                    port: 7001,
+                    name: "停用".into(),
+                    enabled: false,
+                    mode: PortMode::Fixed,
+                    node_name: Some("美国 洛杉矶 01".into()),
+                    region_filter: None,
+                    chain_hops: vec![],
+                    allow_lan: false,
+                    auth_enabled: false,
+                    username: None,
+                    password: None,
+                },
+            ],
+        };
+
+        let gen = generate_runtime_yaml(&cfg, "127.0.0.1:19999", "abc").unwrap();
+        assert_eq!(gen.active_ports, vec![8888, 9000]);
+        assert!(gen.warnings.is_empty());
+        assert!(gen.yaml.contains("port-8888"));
+        assert!(gen.yaml.contains("port-9000"));
+        assert!(!gen.yaml.contains("port-7001"));
+        assert!(gen.yaml.contains("username: demo"));
+        assert!(gen.yaml.contains("listen: 0.0.0.0"));
+        assert!(gen.yaml.contains("listen: 127.0.0.1"));
+        assert!(gen.yaml.contains("tun:\n  enable: false"));
+        assert!(gen.yaml.contains("udp: false"));
+        assert!(!gen.yaml.contains("udp: true"));
+
+        // 验证指定物理出站网卡时自动写入节点的 interface-name
+        let mut cfg_with_iface = cfg.clone();
+        cfg_with_iface.settings.outbound_interface = Some("en0".into());
+        let gen_iface = generate_runtime_yaml(&cfg_with_iface, "127.0.0.1:19999", "abc").unwrap();
+        assert!(gen_iface.yaml.contains("interface-name: en0"));
+    }
+
+    #[test]
+    fn test_generate_chain_2hop_and_3hop_with_en0_isolation() {
+        let settings = AppSettings {
+            outbound_interface: Some("en0".into()),
+            ..Default::default()
+        };
+
+        let cfg = AppConfig {
+            nodes: sample_nodes(),
+            subscriptions: vec![],
+            settings,
+            ports: vec![
+                PortMapping {
+                    id: "c2".into(),
+                    port: 8889,
+                    name: "两跳链式".into(),
+                    enabled: true,
+                    mode: PortMode::Fixed,
+                    node_name: Some("US San Jose 02".into()),
+                    region_filter: None,
+                    chain_hops: vec![
+                        ChainHop {
+                            mode: PortMode::Fixed,
+                            node_name: Some("日本 东京 03".into()),
+                            region_filter: None,
+                        },
+                        ChainHop {
+                            mode: PortMode::Fixed,
+                            node_name: Some("US San Jose 02".into()),
+                            region_filter: None,
+                        },
+                    ],
+                    allow_lan: false,
+                    auth_enabled: false,
+                    username: None,
+                    password: None,
+                },
+                PortMapping {
+                    id: "c3".into(),
+                    port: 8890,
+                    name: "三跳链式".into(),
+                    enabled: true,
+                    mode: PortMode::Fixed,
+                    node_name: Some("US San Jose 02".into()),
+                    region_filter: None,
+                    chain_hops: vec![
+                        ChainHop {
+                            mode: PortMode::Fixed,
+                            node_name: Some("日本 东京 03".into()),
+                            region_filter: None,
+                        },
+                        ChainHop {
+                            mode: PortMode::Fixed,
+                            node_name: Some("美国 洛杉矶 01".into()),
+                            region_filter: None,
+                        },
+                        ChainHop {
+                            mode: PortMode::Fixed,
+                            node_name: Some("US San Jose 02".into()),
+                            region_filter: None,
+                        },
+                    ],
+                    allow_lan: false,
+                    auth_enabled: false,
+                    username: None,
+                    password: None,
+                },
+            ],
+        };
+
+        let gen = generate_runtime_yaml(&cfg, "127.0.0.1:19999", "abc").unwrap();
+        assert_eq!(gen.active_ports, vec![8889, 8890]);
+        assert!(gen.warnings.is_empty());
+
+        let parsed: YamlValue = serde_yaml::from_str(&gen.yaml).unwrap();
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+
+        // 验证派生的 __chain 节点带有 dialer-proxy 且绝不带 interface-name
+        let hop2_8889 = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("__chain-8889-hop2"))
+            .expect("应生成 8889 第 2 跳副本");
+        assert_eq!(hop2_8889["dialer-proxy"].as_str(), Some("grp-port-8889-hop1"));
+        assert!(hop2_8889.get("interface-name").is_none());
+
+        let hop3_8890 = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("__chain-8890-hop3"))
+            .expect("应生成 8890 第 3 跳副本");
+        assert_eq!(hop3_8890["dialer-proxy"].as_str(), Some("__chain-8890-hop2"));
+        assert!(hop3_8890.get("interface-name").is_none());
+
+        // 基础前置节点依然保留 interface-name: en0
+        let base_jp = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("日本 东京 03"))
+            .unwrap();
+        assert_eq!(base_jp["interface-name"].as_str(), Some("en0"));
+    }
+
+    #[test]
+    fn test_reject_chain_self_loop() {
+        let nodes = sample_nodes();
+        let bad = vec![
+            ChainHop {
+                mode: PortMode::Fixed,
+                node_name: Some("日本 东京 03".into()),
+                region_filter: None,
+            },
+            ChainHop {
+                mode: PortMode::Fixed,
+                node_name: Some("日本 东京 03".into()),
+                region_filter: None,
+            },
+        ];
+        assert!(validate_chain_hops(&bad, &nodes).is_err());
+    }
+}

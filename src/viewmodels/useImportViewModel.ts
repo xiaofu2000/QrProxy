@@ -55,13 +55,15 @@ export function useImportViewModel({
 
   const detection = useMemo(() => detectImportContent(text), [text]);
 
-  /** 是否显示名称输入：订阅链接为「订阅名称」，住宅 IP 为「节点名称」 */
+  /** 名称输入的标签：订阅链接为「订阅名称」，住宅 IP 为「节点名称」，其余可导入内容为「分组名称」 */
   const nameLabel =
     detection.kind === 'subscription'
       ? '订阅名称（可选）'
       : detection.kind === 'landing'
         ? '节点名称（可选）'
-        : null;
+        : detection.kind === 'empty' || detection.kind === 'unknown'
+          ? null
+          : '分组名称（可选，默认“手动导入节点”）';
   const showProtocol = detection.kind === 'landing';
 
   const canSubmit =
@@ -110,7 +112,7 @@ export function useImportViewModel({
         }
         default: {
           // clashYaml / shareLinks / base64 都交给手动导入
-          const snapshot = await tauriBridge.importManualNodes(null, detection.payload);
+          const snapshot = await tauriBridge.importManualNodes(customName, detection.payload);
           applySnapshot(snapshot);
           const what = describeNewSource(config, snapshot.config);
           message = what ? `已导入${what}` : '节点已导入';

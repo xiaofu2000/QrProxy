@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Copy } from 'lucide-react';
 import type { CopyFormatOption } from '../models/portRows';
 import { useEscapeKey } from './useEscapeKey';
@@ -33,6 +33,16 @@ export const PortCopyButton: React.FC<PortCopyButtonProps> = ({
   const wrapperRef = useRef<HTMLDivElement>(null);
 
   useEscapeKey(open, () => setOpen(false));
+
+  // 点击按钮与菜单以外的任何地方时收起
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (!wrapperRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [open]);
 
   const toggleMenu = () => {
     if (!open && wrapperRef.current) {
@@ -75,54 +85,46 @@ export const PortCopyButton: React.FC<PortCopyButtonProps> = ({
       </button>
 
       {open && (
-        <>
-          {/* 透明遮罩：点空白处收起菜单 */}
-          <div
-            aria-hidden="true"
-            className="fixed inset-0 z-20"
-            onMouseDown={() => setOpen(false)}
-          />
-          <div
-            role="menu"
-            aria-label={`端口 ${port} 的复制格式`}
-            className={`absolute right-0 z-30 w-[300px] max-w-[calc(100vw-48px)] overflow-hidden rounded-lg border py-1 shadow-lg ${
-              openUp ? 'bottom-full mb-1' : 'top-full mt-1'
-            }`}
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-subtle)',
-            }}
-          >
-            {formats.map((f) => (
-              <button
-                key={f.key}
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onCopy(f.text);
+        <div
+          role="menu"
+          aria-label={`端口 ${port} 的复制格式`}
+          className={`absolute right-0 z-30 w-[300px] max-w-[calc(100vw-48px)] overflow-hidden rounded-lg border py-1 shadow-lg ${
+            openUp ? 'bottom-full mb-1' : 'top-full mt-1'
+          }`}
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          {formats.map((f) => (
+            <button
+              key={f.key}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onCopy(f.text);
+              }}
+              className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-black/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500"
+            >
+              <span
+                className="w-[58px] shrink-0 text-[11.5px] font-medium"
+                style={{
+                  color: f.key === 'lan' ? 'var(--accent)' : 'var(--text-muted)',
                 }}
-                className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-black/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500"
               >
-                <span
-                  className="w-[58px] shrink-0 text-[11.5px] font-medium"
-                  style={{
-                    color: f.key === 'lan' ? 'var(--accent)' : 'var(--text-muted)',
-                  }}
-                >
-                  {f.note}
-                </span>
-                <span
-                  className="font-mono-tabular min-w-0 flex-1 truncate text-[12px]"
-                  style={{ color: 'var(--text-primary)' }}
-                  title={f.text}
-                >
-                  {f.text}
-                </span>
-              </button>
-            ))}
-          </div>
-        </>
+                {f.note}
+              </span>
+              <span
+                className="font-mono-tabular min-w-0 flex-1 truncate text-[12px]"
+                style={{ color: 'var(--text-primary)' }}
+                title={f.text}
+              >
+                {f.text}
+              </span>
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );

@@ -1,4 +1,5 @@
 import { getEffectiveHops } from './formatters';
+import { getHopRole } from './portChain';
 import type { PortMapping } from './types';
 
 /** 某个节点被某个端口的某一跳使用 */
@@ -10,13 +11,10 @@ export interface NodeUsage {
 }
 
 /**
- * 链路中第 index 跳（共 count 跳）的角色简称
+ * 链路中第 index 跳（共 count 跳）的角色简称（与端口页共用同一套称呼）
  */
 export function hopRoleLabel(index: number, count: number): string {
-  if (count <= 1) return '出口';
-  if (index === count - 1) return '落地';
-  if (index === 0) return '前置';
-  return '中转';
+  return getHopRole(index, count).short;
 }
 
 /**

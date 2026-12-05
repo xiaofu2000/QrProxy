@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { aggregateSubscriptionSummary } from '../models/formatters';
 import { findAffectedPorts, formatAffectedPort } from '../models/nodeUsage';
-import type { AppConfig, AppSnapshot, Subscription, ToastItem } from '../models/types';
+import type { AppConfig, AppSnapshot, PushToast, Subscription } from '../models/types';
 import {
   copyToClipboard,
   extractErrorMessage,
@@ -11,7 +11,7 @@ import {
 interface UseSubscriptionsViewModelParams {
   config: AppConfig;
   applySnapshot: (snapshot: AppSnapshot) => void;
-  pushToast: (kind: ToastItem['kind'], message: string) => void;
+  pushToast: PushToast;
 }
 
 /** 待确认删除的来源 */

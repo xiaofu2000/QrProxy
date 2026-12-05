@@ -56,7 +56,7 @@ const SaveStatusText: React.FC<{ status: SettingsSaveStatus }> = ({ status }) =>
           style={{ color: 'var(--danger-text)' }}
           title={status.message}
         >
-          <span className="truncate">保存失败：{status.message}</span>
+          <span className="truncate">{status.message}</span>
         </span>
       );
       break;
@@ -88,6 +88,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
       vm.editText(field, e.target.value),
     onBlur: () => vm.commitText(field),
     onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         vm.commitText(field);

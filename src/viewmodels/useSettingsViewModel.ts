@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   applySettingsPatch,
   formatSettingsTextField,
+  normalizeOptionalText,
   parseSettingsTextField,
   rollbackFailedSettings,
   settingsEqual,
@@ -122,7 +123,16 @@ export function useSettingsViewModel({
         }
       } catch (err) {
         const message = extractErrorMessage(err);
-        batchErrorRef.current = message;
+        // 后端是「先写入配置、再重启 / 重载内核」，报错时新值可能已经保存：
+        // 重新拉一次快照，以后端实际保存的设置为准；拉不到再退回本地回滚
+        try {
+          const snapshot = await tauriBridge.getAppSnapshot();
+          confirmedRef.current = snapshot.config.settings;
+          applySnapshot(snapshot);
+        } catch {
+          // 保持 confirmedRef 为上一次确认成功的值
+        }
+        const persisted = settingsEqual(payload, confirmedRef.current);
         const rolled = rollbackFailedSettings(
           latestRef.current,
           payload,
@@ -130,7 +140,11 @@ export function useSettingsViewModel({
         );
         latestRef.current = rolled;
         setCurrent(rolled);
-        pushToast('error', `保存设置失败：${message}`);
+        const text = persisted
+          ? `设置已保存，但应用到内核时出错：${message}`
+          : `保存设置失败：${message}`;
+        batchErrorRef.current = text;
+        pushToast('error', text);
       } finally {
         pendingRef.current -= 1;
         if (pendingRef.current === 0) {
@@ -180,11 +194,53 @@ export function useSettingsViewModel({
     setEditing((prev) => ({ ...prev, [field]: raw }));
   }, []);
 
+  /**
+   * 内核路径：改路径会让后端重启正在运行的内核，所以先检测、通过才保存；
+   * 检测不通过时保留输入框里的内容但不保存（留空表示恢复自动探测，直接保存）
+   */
+  const commitMihomoPath = useCallback(
+    async (raw: string) => {
+      const next = normalizeOptionalText(raw);
+      /** 输入框内容在检测期间没被继续修改时，才结束本地编辑状态 */
+      const finishEditing = () =>
+        setEditing((prev) => {
+          if (prev.mihomoPath !== raw) return prev;
+          const rest = { ...prev };
+          delete rest.mihomoPath;
+          return rest;
+        });
+
+      if (next === latestRef.current.mihomoPath) {
+        finishEditing();
+        return;
+      }
+      if (next !== null) {
+        setProbing(true);
+        try {
+          const [path, version] = await tauriBridge.probeMihomoBinary(next);
+          setProbeMessage(`检测通过：${version}（${path}）`);
+        } catch (err) {
+          setProbeMessage(`检测失败，路径未保存：${extractErrorMessage(err)}`);
+          return;
+        } finally {
+          setProbing(false);
+        }
+      }
+      finishEditing();
+      commitPatch({ mihomoPath: next });
+    },
+    [commitPatch],
+  );
+
   /** 文本/数字输入：失焦或回车时提交（值没变不保存） */
   const commitText = useCallback(
     (field: SettingsTextField) => {
       const raw = editing[field];
       if (raw === undefined) return;
+      if (field === 'mihomoPath') {
+        void commitMihomoPath(raw);
+        return;
+      }
       setEditing((prev) => {
         const rest = { ...prev };
         delete rest[field];
@@ -192,7 +248,7 @@ export function useSettingsViewModel({
       });
       commitPatch(parseSettingsTextField(field, raw));
     },
-    [editing, commitPatch],
+    [editing, commitPatch, commitMihomoPath],
   );
 
   const probeBinary = useCallback(async () => {

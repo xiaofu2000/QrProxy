@@ -369,6 +369,8 @@ export const NodePickerModal: React.FC<NodePickerModalProps> = ({
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
                   onKeyDown={(e) => {
+                    // 输入法里用回车确认候选词时不应用
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter' && keywordCount && keywordCount.total > 0) {
                       pickAuto(keywordTrimmed);
                     }

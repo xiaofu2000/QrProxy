@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getEffectiveHops, suggestNextPort } from '../models/formatters';
 import {
   buildPickerMeta,
@@ -34,7 +34,6 @@ import type {
   PortCheckResult,
   PortMapping,
   PortRuntimeStats,
-  ProxyNode,
   PushToast,
 } from '../models/types';
 import {
@@ -78,7 +77,6 @@ interface UsePortsViewModelParams {
   pendingBindNode: string | null;
   clearPendingBindNode: () => void;
   applySnapshot: (snapshot: AppSnapshot) => void;
-  updateSingleNodeInConfig: (node: ProxyNode) => void;
   /** 第三个参数可带操作按钮，如删除端口后的「撤销」 */
   pushToast: PushToast;
 }
@@ -107,6 +105,10 @@ export function usePortsViewModel({
   const [savingPort, setSavingPort] = useState(false);
   const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
   const [checkingPort, setCheckingPort] = useState(false);
+  /** 端口占用检测的序号：只接受最新一次检测的返回，丢弃过期结果 */
+  const portCheckSeqRef = useRef(0);
+  /** 抽屉当前是否打开（供轻提示里的「撤销」这类延后触发的回调读取最新状态） */
+  const draftOpenRef = useRef(false);
 
   const [pickerTarget, setPickerTarget] = useState<PickerTarget | null>(null);
 
@@ -123,6 +125,8 @@ export function usePortsViewModel({
 
   /** 打开编辑抽屉并重置端口检测结果 */
   const openDraft = useCallback((next: PortEditorDraft) => {
+    portCheckSeqRef.current += 1;
+    setCheckingPort(false);
     setDraft(next);
     setPortCheck(null);
     setPickerTarget(null);
@@ -207,14 +211,18 @@ export function usePortsViewModel({
   /** 检测本机端口占用（ignorePortId 为编辑中的端口自身） */
   const checkPortAvailability = useCallback(
     async (port: number, allowLan: boolean, ignorePortId?: string) => {
+      const seq = (portCheckSeqRef.current += 1);
+      const isLatest = () => seq === portCheckSeqRef.current;
       setCheckingPort(true);
       try {
         const res = await tauriBridge.checkPort(port, allowLan, ignorePortId);
-        setPortCheck(res);
+        if (isLatest()) setPortCheck(res);
       } catch (err) {
-        setPortCheck({ port, available: false, reason: extractErrorMessage(err) });
+        if (isLatest()) {
+          setPortCheck({ port, available: false, reason: extractErrorMessage(err) });
+        }
       } finally {
-        setCheckingPort(false);
+        if (isLatest()) setCheckingPort(false);
       }
     },
     [],
@@ -222,6 +230,9 @@ export function usePortsViewModel({
 
   // 端口号或局域网开关变化时防抖检测端口占用
   const draftOpen = draft !== null;
+  useEffect(() => {
+    draftOpenRef.current = draftOpen;
+  }, [draftOpen]);
   const draftPortText = draft?.portText ?? '';
   const draftAllowLan = draft?.allowLan ?? false;
   const draftId = draft?.id ?? undefined;
@@ -347,6 +358,21 @@ export function usePortsViewModel({
       if (!target) return;
       setPickerTarget(null);
       if (target.source === 'row') {
+        // 这条链路还有别的跳也缺节点时，后端会因整条链路校验不过而拒绝单跳切换：
+        // 改为打开编辑抽屉并带上这次选择，让用户一次补齐
+        const row = rows.find((r) => r.mapping.id === target.portId);
+        if (row && row.hops.some((h) => h.missing && h.hopIndex !== target.hopIndex)) {
+          const base = createDraftFromMapping(row.mapping);
+          openDraft({
+            ...base,
+            hops: replaceEditorHop(base.hops, target.hopIndex, hop),
+          });
+          pushToast(
+            'info',
+            `端口 ${row.mapping.port} 还有其他跳的节点已被移除，请在这里一并重选后保存`,
+          );
+          return;
+        }
         void applyRowPick(target.portId, target.hopIndex, hop);
         return;
       }
@@ -359,7 +385,7 @@ export function usePortsViewModel({
         return { ...cur, hops };
       });
     },
-    [pickerTarget, applyRowPick],
+    [pickerTarget, applyRowPick, rows, openDraft, pushToast],
   );
 
   // ───────────── 端口行操作 ─────────────
@@ -385,7 +411,10 @@ export function usePortsViewModel({
     [applySnapshot, pushToast, setBusy],
   );
 
-  /** 删除端口：立即删除，轻提示里可「撤销」（用原配置重新创建，排到列表末尾） */
+  /**
+   * 删除端口：立即删除，轻提示里可「撤销」（用原配置重新创建）。
+   * 原配置已无法直接恢复时（节点已被移除、端口被别的程序占用等），改为打开编辑抽屉让用户处理后保存
+   */
   const deletePort = useCallback(
     async (mapping: PortMapping) => {
       setDeletingId(mapping.id);
@@ -403,7 +432,16 @@ export function usePortsViewModel({
                 applySnapshot(restored);
                 pushToast('success', `已恢复端口 ${mapping.port}`);
               } catch (err) {
-                pushToast('error', `恢复失败：${extractErrorMessage(err)}`);
+                const reason = extractErrorMessage(err);
+                if (draftOpenRef.current) {
+                  pushToast('error', `恢复失败：${reason}`);
+                  return;
+                }
+                openDraft({ ...createDraftFromMapping(mapping), id: null, enabled: true });
+                pushToast(
+                  'warn',
+                  `端口 ${mapping.port} 没能直接恢复（${reason}），已打开编辑抽屉，处理后保存即可`,
+                );
               }
             })();
           },
@@ -414,7 +452,7 @@ export function usePortsViewModel({
         setDeletingId(null);
       }
     },
-    [applySnapshot, pushToast],
+    [applySnapshot, pushToast, openDraft],
   );
 
   /** 复制地址到剪贴板，并在按钮上短暂显示「已复制」 */

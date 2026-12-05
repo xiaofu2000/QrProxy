@@ -4,6 +4,8 @@ import { useEffect, useRef } from 'react';
 const escapeStack: Array<{ current: () => void }> = [];
 
 function handleKeyDown(e: KeyboardEvent): void {
+  // 输入法组合输入中的 Esc 只是取消候选词，不应该顺带把浮层关掉
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key !== 'Escape') return;
   const top = escapeStack[escapeStack.length - 1];
   if (!top) return;

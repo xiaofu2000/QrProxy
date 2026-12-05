@@ -67,9 +67,6 @@ export const tauriBridge = {
   togglePort: (portId: string, enabled: boolean) =>
     invoke<AppSnapshot>('toggle_port', { portId, enabled }),
 
-  switchPortNode: (portId: string, nodeName: string) =>
-    invoke<AppSnapshot>('switch_port_node', { portId, nodeName }),
-
   switchPortHop: (portId: string, hopIndex: number, nodeName: string) =>
     invoke<AppSnapshot>('switch_port_hop', { portId, hopIndex, nodeName }),
 

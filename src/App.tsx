@@ -4,6 +4,7 @@ import { ImportDialog } from './components/ImportDialog';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
 import { useAppViewModel } from './viewmodels/useAppViewModel';
+import { useDocumentTheme } from './viewmodels/useDocumentTheme';
 import { useImportViewModel } from './viewmodels/useImportViewModel';
 import { useLogsViewModel } from './viewmodels/useLogsViewModel';
 import { useNodesViewModel } from './viewmodels/useNodesViewModel';
@@ -32,7 +33,6 @@ export const App: React.FC = () => {
     pendingBindNode: appVm.pendingBindNode,
     clearPendingBindNode: appVm.clearPendingBindNode,
     applySnapshot: appVm.applySnapshot,
-    updateSingleNodeInConfig: appVm.updateSingleNodeInConfig,
     openImport: appVm.openImport,
     pushToast: appVm.pushToast,
   });
@@ -75,6 +75,9 @@ export const App: React.FC = () => {
     applySnapshot: appVm.applySnapshot,
     pushToast: appVm.pushToast,
   });
+
+  // 主题跟随设置页的本地值：切换立即生效，不等保存请求返回（保存失败会随设置一起回滚）
+  useDocumentTheme(settingsVm.settings.theme);
 
   const enabledPortsCount = appVm.config.ports.filter((p) => p.enabled).length;
 

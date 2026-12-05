@@ -175,7 +175,7 @@ export function aggregateSubscriptionSummary(
       hasSubscriptions: false,
       hasTrafficInfo: false,
       remainingText: '暂未添加订阅',
-      expireText: '前往「订阅」导入',
+      expireText: '前往「节点」页导入',
       usedRatio: 0,
     };
   }

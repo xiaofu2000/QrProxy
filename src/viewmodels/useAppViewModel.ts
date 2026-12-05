@@ -8,7 +8,6 @@ import type {
   PortRuntimeStats,
   ProxyNode,
   PushToast,
-  ThemeMode,
   ToastItem,
 } from '../models/types';
 import { extractErrorMessage, tauriBridge } from '../services/tauriBridge';
@@ -41,20 +40,7 @@ const DEFAULT_KERNEL: KernelStatus = {
 };
 
 /**
- * 解析当前应生效的浅色/深色主题并写入根节点属性
- */
-function applyDocumentTheme(theme: ThemeMode): void {
-  const root = document.documentElement;
-  if (theme === 'system') {
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    root.dataset.theme = prefersDark ? 'dark' : 'light';
-  } else {
-    root.dataset.theme = theme;
-  }
-}
-
-/**
- * 全局应用协调 ViewModel：统一管理快照状态、事件监听、实时速率轮询、主题、轻提示、
+ * 全局应用协调 ViewModel：统一管理快照状态、事件监听、实时速率轮询、轻提示、
  * 内核启停（顶栏与端口页共用）以及全局「导入节点」弹窗的开关
  */
 export function useAppViewModel() {
@@ -112,17 +98,6 @@ export function useAppViewModel() {
       pushToast('error', `刷新状态失败：${extractErrorMessage(err)}`);
     }
   }, [applySnapshot, pushToast]);
-
-  // 同步应用主题（支持跟随系统变化）
-  useEffect(() => {
-    applyDocumentTheme(config.settings.theme);
-    if (config.settings.theme !== 'system') return;
-
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const listener = () => applyDocumentTheme('system');
-    media.addEventListener('change', listener);
-    return () => media.removeEventListener('change', listener);
-  }, [config.settings.theme]);
 
   // 初始化拉取快照、日志，并注册后端实时事件监听
   useEffect(() => {

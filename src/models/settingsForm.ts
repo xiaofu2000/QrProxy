@@ -1,5 +1,8 @@
 import type { AppSettings } from './types';
 
+/** 出站物理网卡“自动选择当前活跃物理网卡”模式标识 */
+export const OUTBOUND_INTERFACE_AUTO = 'auto';
+
 /** 测速地址为空时回落的默认值 */
 export const DEFAULT_SPEED_TEST_URL = 'https://www.gstatic.com/generate_204';
 

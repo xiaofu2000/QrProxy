@@ -16,14 +16,14 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::config_gen::{
-    chain_exit_proxy_name, generate_runtime_yaml, group_name_for_port, hop1_group_name_for_port,
-    listener_name_for_port,
+    chain_exit_proxy_name, generate_runtime_yaml_with_detected_interface, group_name_for_port,
+    hop1_group_name_for_port, listener_name_for_port,
 };
 use crate::models::{
     AppConfig, DelayStatus, KernelState, KernelStatus, LogEntry, PortMapping, PortMode,
-    PortRuntimeStats,
+    PortRuntimeStats, OUTBOUND_INTERFACE_AUTO,
 };
-use crate::port_check::{detect_lan_ip, find_free_local_port};
+use crate::port_check::{detect_default_physical_interface, detect_lan_ip, find_free_local_port};
 use crate::storage::StorageManager;
 
 /// 路径段编码字符集（对所有非字母数字及 `._-~` 字符做百分号编码，安全支持中文/空格/斜杠节点名）
@@ -280,7 +280,13 @@ impl MihomoManager {
             .map(char::from)
             .collect();
 
-        let generated = generate_runtime_yaml(config, &ctrl_addr, &secret)?;
+        let detected_physical = detect_default_physical_interface();
+        let generated = generate_runtime_yaml_with_detected_interface(
+            config,
+            &ctrl_addr,
+            &secret,
+            detected_physical.as_deref(),
+        )?;
         for warning in &generated.warnings {
             self.push_log("warn", "app", warning.clone()).await;
         }
@@ -301,13 +307,29 @@ impl MihomoManager {
             let _ = self.app_handle.emit("kernel-status", &guard.status);
         }
 
+        let iface_summary = match generated.resolved_outbound_interface.as_deref() {
+            Some(iface)
+                if config
+                    .settings
+                    .outbound_interface
+                    .as_deref()
+                    .map(|v| v.eq_ignore_ascii_case(OUTBOUND_INTERFACE_AUTO))
+                    .unwrap_or(false) =>
+            {
+                format!("{}（自动）", iface)
+            }
+            Some(iface) => iface.to_string(),
+            None => "跟随系统路由".to_string(),
+        };
+
         self.push_log(
             "info",
             "app",
             format!(
-                "正在启动 mihomo 内核（路径：{}，控制端口：{}，活跃映射端口：{} 个）",
+                "正在启动 mihomo 内核（路径：{}，控制端口：{}，出站网卡：{}，活跃映射端口：{} 个）",
                 binary_path.display(),
                 ctrl_port,
+                iface_summary,
                 generated.active_ports.len()
             ),
         )
@@ -441,7 +463,13 @@ impl MihomoManager {
             return self.start(config).await;
         };
 
-        let generated = generate_runtime_yaml(config, &ctrl_addr, &secret)?;
+        let detected_physical = detect_default_physical_interface();
+        let generated = generate_runtime_yaml_with_detected_interface(
+            config,
+            &ctrl_addr,
+            &secret,
+            detected_physical.as_deref(),
+        )?;
         for warning in &generated.warnings {
             self.push_log("warn", "app", warning.clone()).await;
         }
@@ -557,7 +585,13 @@ impl MihomoManager {
         }
 
         // 同步持久化磁盘上的 runtime.yaml（不触发内核重载），保证下次重启一致
-        if let Ok(generated) = generate_runtime_yaml(config, &ctrl_addr, &secret) {
+        let detected_physical = detect_default_physical_interface();
+        if let Ok(generated) = generate_runtime_yaml_with_detected_interface(
+            config,
+            &ctrl_addr,
+            &secret,
+            detected_physical.as_deref(),
+        ) {
             let _ = self.storage.save_runtime_yaml(&generated.yaml);
         }
 

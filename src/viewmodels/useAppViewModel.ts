@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { OUTBOUND_INTERFACE_AUTO } from '../models/settingsForm';
 import type {
   AppConfig,
   AppSnapshot,
@@ -18,7 +19,7 @@ const DEFAULT_CONFIG: AppConfig = {
   nodes: [],
   settings: {
     mihomoPath: null,
-    outboundInterface: null,
+    outboundInterface: OUTBOUND_INTERFACE_AUTO,
     enableUdp: false,
     speedTestUrl: 'https://www.gstatic.com/generate_204',
     speedTestTimeoutMs: 5000,

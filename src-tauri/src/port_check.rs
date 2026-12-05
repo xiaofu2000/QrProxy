@@ -73,10 +73,99 @@ pub fn find_free_local_port() -> Result<u16, String> {
     Ok(port)
 }
 
+/// 判断 IPv4 地址是否属于 RFC 2544 / 常见代理 TUN 虚拟网卡 FakeIP 网段（198.18.0.0/15）
+fn is_fake_ip_range(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+}
+
+/// 判断网卡名或 IP 是否属于虚拟/隧道网卡（兼容 macOS 与 Windows 常见 VPN/虚拟网卡命名）
+pub fn is_virtual_interface(name: &str, ip: Ipv4Addr) -> bool {
+    if is_fake_ip_range(ip) {
+        return true;
+    }
+
+    let lower = name.to_ascii_lowercase();
+    let is_apple_ap = lower.starts_with("ap")
+        && lower.len() > 2
+        && lower[2..].bytes().all(|b| b.is_ascii_digit());
+
+    is_apple_ap
+        || lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("bridge")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("veth")
+        || lower.starts_with("feth")
+        || lower.starts_with("anpi")
+        || lower.starts_with("docker")
+        || lower.starts_with("zt")
+        || lower.contains("virtual")
+        || lower.contains("vethernet")
+        || lower.contains("vmware")
+        || lower.contains("hyper-v")
+        || lower.contains("tailscale")
+        || lower.contains("zerotier")
+        || lower.contains("wintun")
+        || lower.contains("wireguard")
+        || lower.contains("clash")
+        || lower.contains("mihomo")
+        || lower.contains("sing")
+        || lower.contains("nordlynx")
+        || lower.contains("proton")
+}
+
+/// 评估物理网卡优先级（数值越小越优先）：优先主 Wi-Fi / 有线物理网卡
+fn physical_interface_priority(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower == "en0" {
+        0
+    } else if lower.starts_with("wi-fi")
+        || lower.starts_with("wlan")
+        || lower.starts_with("ethernet")
+        || lower.contains("以太网")
+        || lower.starts_with("en")
+        || lower.starts_with("eth")
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// 从已枚举的网卡列表中选出默认活跃物理网卡名称
+pub fn pick_primary_physical_interface(interfaces: &[NetworkInterfaceInfo]) -> Option<String> {
+    interfaces
+        .iter()
+        .filter(|iface| !iface.is_virtual)
+        .min_by(|a, b| {
+            physical_interface_priority(&a.name)
+                .cmp(&physical_interface_priority(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        })
+        .map(|iface| iface.name.clone())
+}
+
+/// 自动探测当前系统中优先级最高的活跃物理网卡（用于「自动绑定物理网卡」出站隔离）
+pub fn detect_default_physical_interface() -> Option<String> {
+    let interfaces = list_network_interfaces();
+    pick_primary_physical_interface(&interfaces)
+}
+
 /// 获取本机局域网 IPv4 地址，用于开启局域网共享时展示和复制
 pub fn detect_lan_ip() -> Option<String> {
+    let interfaces = list_network_interfaces();
+    if let Some(primary_name) = pick_primary_physical_interface(&interfaces) {
+        if let Some(found) = interfaces.into_iter().find(|i| i.name == primary_name) {
+            return Some(found.ip);
+        }
+    }
+
     match local_ip_address::local_ip() {
-        Ok(IpAddr::V4(ip)) if !ip.is_loopback() => Some(ip.to_string()),
+        Ok(IpAddr::V4(ip)) if !ip.is_loopback() && !is_fake_ip_range(ip) => Some(ip.to_string()),
         _ => None,
     }
 }
@@ -101,21 +190,7 @@ pub fn list_network_interfaces() -> Vec<NetworkInterfaceInfo> {
             continue;
         }
 
-        let lower = name.to_ascii_lowercase();
-        let is_virtual = lower.starts_with("utun")
-            || lower.starts_with("tun")
-            || lower.starts_with("tap")
-            || lower.starts_with("wg")
-            || lower.starts_with("bridge")
-            || lower.starts_with("awdl")
-            || lower.starts_with("llw")
-            || lower.starts_with("veth")
-            || lower.starts_with("docker")
-            || lower.contains("virtual")
-            || lower.contains("vmware")
-            || lower.contains("hyper-v")
-            || lower.contains("tailscale")
-            || lower.contains("wintun");
+        let is_virtual = is_virtual_interface(&name, v4);
 
         result.push(NetworkInterfaceInfo {
             name,
@@ -124,8 +199,15 @@ pub fn list_network_interfaces() -> Vec<NetworkInterfaceInfo> {
         });
     }
 
-    // 物理网卡优先，其次按网卡名称排序（en0 会自然排在最前）
-    result.sort_by(|a, b| a.is_virtual.cmp(&b.is_virtual).then_with(|| a.name.cmp(&b.name)));
+    // 物理网卡优先，其次按常见主网卡优先级与名称排序（macOS 下 en0 自然排在最前）
+    result.sort_by(|a, b| {
+        a.is_virtual
+            .cmp(&b.is_virtual)
+            .then_with(|| {
+                physical_interface_priority(&a.name).cmp(&physical_interface_priority(&b.name))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
     result
 }
 
@@ -150,5 +232,45 @@ mod tests {
 
         let allowed = check_port_available(occupied_port, false, &[occupied_port]);
         assert!(allowed.available);
+    }
+
+    #[test]
+    fn test_virtual_and_primary_physical_interface_selection() {
+        // FakeIP 网段与常见虚拟/VPN 网卡必须被识别为虚拟网卡
+        assert!(is_virtual_interface("utun4", Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_virtual_interface("Meta", Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_virtual_interface("vEthernet (WSL)", Ipv4Addr::new(172, 24, 0, 1)));
+        assert!(is_virtual_interface("ap1", Ipv4Addr::new(192, 168, 2, 1)));
+        assert!(!is_virtual_interface("en0", Ipv4Addr::new(172, 20, 10, 2)));
+        assert!(!is_virtual_interface("WLAN", Ipv4Addr::new(192, 168, 1, 10)));
+
+        let list = vec![
+            NetworkInterfaceInfo {
+                name: "utun4".into(),
+                ip: "198.18.0.1".into(),
+                is_virtual: true,
+            },
+            NetworkInterfaceInfo {
+                name: "en5".into(),
+                ip: "192.168.10.2".into(),
+                is_virtual: false,
+            },
+            NetworkInterfaceInfo {
+                name: "en0".into(),
+                ip: "172.20.10.2".into(),
+                is_virtual: false,
+            },
+        ];
+        assert_eq!(
+            pick_primary_physical_interface(&list).as_deref(),
+            Some("en0")
+        );
+
+        let virtual_only = vec![NetworkInterfaceInfo {
+            name: "utun4".into(),
+            ip: "198.18.0.1".into(),
+            is_virtual: true,
+        }];
+        assert_eq!(pick_primary_physical_interface(&virtual_only), None);
     }
 }

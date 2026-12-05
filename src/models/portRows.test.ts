@@ -156,7 +156,7 @@ describe('portRows 复制格式', () => {
     expect(buildCopyFormats(mapping, '192.168.1.5').map((f) => [f.note, f.text])).toEqual([
       ['主机:端口', '127.0.0.1:8888'],
       ['HTTP', 'http://127.0.0.1:8888'],
-      ['SOCKS5', 'socks5://127.0.0.1:8888'],
+      ['SOCKS5h', 'socks5h://127.0.0.1:8888'],
     ]);
   });
 
@@ -171,7 +171,7 @@ describe('portRows 复制格式', () => {
     const formats = buildCopyFormats(mapping, '192.168.1.5');
     expect(formats.map((f) => f.key)).toEqual(['plain', 'http', 'socks5', 'lan']);
     expect(formats[0].text).toBe('127.0.0.1:8888');
-    expect(formats[2].text).toBe('socks5://team:p%40ss@127.0.0.1:8888');
+    expect(formats[2].text).toBe('socks5h://team:p%40ss@127.0.0.1:8888');
     expect(formats[3]).toEqual({
       key: 'lan',
       note: '局域网',

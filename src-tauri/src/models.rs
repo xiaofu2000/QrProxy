@@ -185,6 +185,9 @@ pub struct NetworkInterfaceInfo {
     pub is_virtual: bool,
 }
 
+/// 出站物理网卡“自动选择当前活跃物理网卡”模式的占位标识
+pub const OUTBOUND_INTERFACE_AUTO: &str = "auto";
+
 /// 应用全局设置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,8 +195,8 @@ pub struct AppSettings {
     /// 自定义 mihomo 可执行文件路径（为空时自动探测）
     #[serde(default)]
     pub mihomo_path: Option<String>,
-    /// 指定出站物理网卡（对应 mihomo 节点的 interface-name，如 macOS 的 en0；为空则跟随系统路由）
-    #[serde(default)]
+    /// 指定出站物理网卡（`"auto"` 表示自动绑定活跃物理网卡，如 macOS 的 en0；为空则跟随系统路由）
+    #[serde(default = "default_outbound_interface")]
     pub outbound_interface: Option<String>,
     /// 是否允许本地监听端口与代理转发 UDP 流量（默认关闭，更适合配合 antify 等纯 TCP 场景）
     #[serde(default)]
@@ -218,6 +221,10 @@ pub struct AppSettings {
     pub theme: ThemeMode,
 }
 
+fn default_outbound_interface() -> Option<String> {
+    Some(OUTBOUND_INTERFACE_AUTO.to_string())
+}
+
 fn default_speed_test_url() -> String {
     "https://www.gstatic.com/generate_204".to_string()
 }
@@ -238,7 +245,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             mihomo_path: None,
-            outbound_interface: None,
+            outbound_interface: default_outbound_interface(),
             enable_udp: false,
             speed_test_url: default_speed_test_url(),
             speed_test_timeout_ms: default_speed_test_timeout_ms(),

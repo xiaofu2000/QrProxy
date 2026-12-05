@@ -44,6 +44,7 @@ describe('formatters 纯函数测试', () => {
       username: null,
       password: null,
     };
+    expect(buildProxyAddress(base, { scheme: 'socks5h' })).toBe('socks5h://127.0.0.1:8888');
     expect(buildProxyAddress(base)).toBe('127.0.0.1:8888');
     expect(
       buildProxyAddress(

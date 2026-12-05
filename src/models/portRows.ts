@@ -152,7 +152,7 @@ export function summarizePorts(ports: PortMapping[], kernelRunning: boolean): st
 /** 复制格式菜单中的一项 */
 export interface CopyFormatOption {
   key: 'plain' | 'http' | 'socks5' | 'lan';
-  /** 格式说明：主机:端口 / HTTP / SOCKS5 / 局域网 */
+  /** 格式说明：主机:端口 / HTTP / SOCKS5h / 局域网 */
   note: string;
   text: string;
 }
@@ -167,7 +167,8 @@ export function getDefaultCopyText(mapping: PortMapping): string {
 }
 
 /**
- * 复制格式菜单列表：主机:端口、http://、socks5://，开了局域网且有 lanIp 时再加局域网地址
+ * 复制格式菜单列表：主机:端口、http://、socks5h://（强制远程 DNS 防泄漏），
+ * 开了局域网且有 lanIp 时再加局域网地址
  */
 export function buildCopyFormats(
   mapping: PortMapping,
@@ -182,8 +183,8 @@ export function buildCopyFormats(
     },
     {
       key: 'socks5',
-      note: 'SOCKS5',
-      text: buildProxyAddress(mapping, { scheme: 'socks5' }),
+      note: 'SOCKS5h',
+      text: buildProxyAddress(mapping, { scheme: 'socks5h' }),
     },
   ];
   if (mapping.allowLan && lanIp) {

@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde_yaml::{Mapping, Value as YamlValue};
 
-use crate::models::{AppConfig, ChainHop, PortMapping, PortMode, ProxyNode};
+use crate::models::{
+    AppConfig, ChainHop, PortMapping, PortMode, ProxyNode, OUTBOUND_INTERFACE_AUTO,
+};
 
 /// DNS URL Fragment（`#<网卡名>`）中需要百分号编码的字符集，兼容 Windows 含空格或中文的网卡名
 const DNS_FRAGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -250,33 +252,72 @@ fn region_label(hop: &ChainHop) -> &str {
         .unwrap_or("全部")
 }
 
-/// 配置生成结果：包含 YAML 字符串和真正生效的监听端口列表
+/// 配置生成结果：包含 YAML 字符串、真正生效的监听端口列表与解析后的物理出站网卡
 #[derive(Debug, Clone)]
 pub struct GeneratedMihomoConfig {
     pub yaml: String,
     /// 本次配置中实际创建的监听端口号列表
     pub active_ports: Vec<u16>,
-    /// 跳过未生效的端口及原因（用于中文日志提示）
+    /// 本次配置实际绑定的物理出站网卡（自动模式已解析为具体网卡名）
+    pub resolved_outbound_interface: Option<String>,
+    /// 跳过未生效的端口或自动网卡回退提示（用于中文日志）
     pub warnings: Vec<String>,
 }
 
-/// 根据应用配置生成 mihomo 运行时 YAML 配置
-///
-/// 核心原则：
-/// 1. 不配置全局 `port` / `mixed-port` / `tun`，不修改系统代理；
-/// 2. 每个启用端口生成独立的 `mixed` listener（同时支持 HTTP 与 SOCKS5）及专属策略组；
-/// 3. 固定节点模式使用 `select` 策略组（目标节点排首位且不含 DIRECT），
-///    节点故障即断开绝不偷偷换出口，同时支持通过 REST API 热切换节点；
-/// 4. 自动选最快模式使用 `url-test` 策略组，按地区筛选候选节点并自动选择最低延迟节点；
-/// 5. 端口内完全不分流，进入该端口的所有流量直接绑定出口策略组。
+/// 解析最终生效的物理出站网卡：
+/// - `"auto"` 模式使用自动探测到的活跃物理网卡；若未探测到则回退跟随系统路由并给出告警
+/// - 具体网卡名直接使用
+/// - 空值表示显式跟随系统路由
+pub fn resolve_effective_outbound_interface(
+    configured: Option<&str>,
+    detected_physical: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let trimmed = configured.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(val) if val.eq_ignore_ascii_case(OUTBOUND_INTERFACE_AUTO) => {
+            match detected_physical.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(iface) => (Some(iface.to_string()), None),
+                None => (
+                    None,
+                    Some("未检测到可用的活跃物理网卡，本次出站暂时回退为跟随系统路由".to_string()),
+                ),
+            }
+        }
+        Some(custom) => (Some(custom.to_string()), None),
+        None => (None, None),
+    }
+}
+
+/// 根据应用配置生成 mihomo 运行时 YAML 配置（不依赖宿主机网卡探测，便于纯单元测试）
 pub fn generate_runtime_yaml(
     config: &AppConfig,
     controller_addr: &str,
     secret: &str,
 ) -> Result<GeneratedMihomoConfig, String> {
+    generate_runtime_yaml_with_detected_interface(config, controller_addr, secret, None)
+}
+
+/// 根据应用配置与探测到的默认物理网卡生成 mihomo 运行时 YAML 配置
+///
+/// 核心原则：
+/// 1. 不配置全局 `port` / `mixed-port` / `tun`，显式关闭 `ipv6`，不修改系统代理；
+/// 2. 每个启用端口生成独立的 `mixed` listener（同时支持 HTTP 与 SOCKS5）及专属策略组；
+/// 3. 固定节点模式使用 `select` 策略组（目标节点排首位且不含 DIRECT），
+///    节点故障即断开绝不偷偷换出口，同时支持通过 REST API 热切换节点；
+/// 4. 自动选最快模式使用 `url-test` 策略组，按地区筛选候选节点并自动选择最低延迟节点；
+/// 5. 端口内完全不分流，进入该端口的所有流量直接绑定出口策略组；
+/// 6. 绑定物理出站网卡时，自动启用走该网卡的加密 DoH 解析节点域名，且不对目标流量使用国内 DNS；
+///    WireGuard 节点强制开启 `remote-dns-resolve` 走隧道内部解析，防止 L3 节点本地 DNS 泄漏。
+pub fn generate_runtime_yaml_with_detected_interface(
+    config: &AppConfig,
+    controller_addr: &str,
+    secret: &str,
+    detected_physical_interface: Option<&str>,
+) -> Result<GeneratedMihomoConfig, String> {
     let mut root = Mapping::new();
     root.insert(y_str("mode"), y_str("rule"));
     root.insert(y_str("allow-lan"), YamlValue::Bool(false));
+    root.insert(y_str("ipv6"), YamlValue::Bool(false));
     root.insert(y_str("log-level"), y_str("info"));
     // 显式关闭 TUN 虚拟网卡，确保绝不接管系统路由
     let mut tun_cfg = Mapping::new();
@@ -289,12 +330,11 @@ pub fn generate_runtime_yaml(
     root.insert(y_str("find-process-mode"), y_str("off"));
 
     let enable_udp = config.settings.enable_udp;
-    let outbound_interface = config
-        .settings
-        .outbound_interface
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let (resolved_outbound_interface, iface_warning) = resolve_effective_outbound_interface(
+        config.settings.outbound_interface.as_deref(),
+        detected_physical_interface,
+    );
+    let outbound_interface = resolved_outbound_interface.as_deref();
 
     // 若指定了物理出站网卡（如 en0），同步启用绑定该网卡的内置 DNS 解析节点域名，
     // 避免系统 DNS 被其他全局 VPN（如小火箭 TUN）劫持返回 FakeIP 导致直出断流
@@ -324,6 +364,8 @@ pub fn generate_runtime_yaml(
                     serde_json::Value::String(iface.to_string()),
                 );
             }
+            // WireGuard 为三层 IP 隧道，强制开启隧道内远程 DNS 解析，避免目标域名在本地泄漏
+            harden_wireguard_dns(obj);
         }
         if let Ok(yaml_node) = serde_yaml::to_value(&raw) {
             proxies_seq.push(yaml_node);
@@ -337,7 +379,7 @@ pub fn generate_runtime_yaml(
     let mut groups_seq: Vec<YamlValue> = Vec::new();
     let mut listeners_seq: Vec<YamlValue> = Vec::new();
     let mut active_ports: Vec<u16> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = iface_warning.into_iter().collect();
 
     for mapping in &config.ports {
         if !mapping.enabled {
@@ -428,6 +470,7 @@ pub fn generate_runtime_yaml(
                         "dialer-proxy".to_string(),
                         serde_json::Value::String(prev_dialer.clone()),
                     );
+                    harden_wireguard_dns(obj);
                 }
 
                 match serde_yaml::to_value(&raw) {
@@ -485,6 +528,7 @@ pub fn generate_runtime_yaml(
     Ok(GeneratedMihomoConfig {
         yaml,
         active_ports,
+        resolved_outbound_interface,
         warnings,
     })
 }
@@ -595,10 +639,42 @@ fn build_port_listener(mapping: &PortMapping, group_name: &str, enable_udp: bool
     YamlValue::Mapping(listener)
 }
 
+/// 对 WireGuard（L3 协议）节点强制开启远程 DNS 解析，防止访问目标网站时触发本地 DNS 泄漏
+fn harden_wireguard_dns(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    let is_wireguard = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|t| t.eq_ignore_ascii_case("wireguard"))
+        .unwrap_or(false);
+    if !is_wireguard {
+        return;
+    }
+
+    obj.entry("remote-dns-resolve".to_string())
+        .or_insert(serde_json::Value::Bool(true));
+
+    let has_dns = obj
+        .get("dns")
+        .and_then(|v| v.as_array())
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false);
+    if !has_dns {
+        obj.insert(
+            "dns".to_string(),
+            serde_json::Value::Array(vec![
+                serde_json::Value::String("1.1.1.1".to_string()),
+                serde_json::Value::String("8.8.8.8".to_string()),
+            ]),
+        );
+    }
+}
+
 /// 为指定物理网卡生成内置 DNS 配置（仅用于内核内部解析域名，不监听本地 DNS 端口）
 ///
-/// 全部采用纯 IP 的加密 DoH（`https://...#<网卡名>`）作为节点域名与默认解析器，
-/// 既绕开本机其他 VPN 的 FakeIP 劫持，也避免明文 UDP 53 解析被干扰，且兼容国内外网络。
+/// 职责隔离：
+/// - `proxy-server-nameserver`（仅解析代理服务器自身域名）：采用国内+海外纯 IP 加密 DoH 走物理网卡，
+///   既绕开本机其他 VPN 的 FakeIP 劫持，也避免明文 UDP 53 投毒，确保节点在国内外均可顺利建连；
+/// - `nameserver`（常规兜底解析）：仅使用海外纯 IP 加密 DoH，绝不放国内 DNS，防止目标域名走国内解析泄漏。
 fn build_interface_dns_config(iface: &str) -> YamlValue {
     let encoded_iface = utf8_percent_encode(iface, DNS_FRAGMENT_ENCODE_SET).to_string();
 
@@ -607,10 +683,14 @@ fn build_interface_dns_config(iface: &str) -> YamlValue {
         y_str(&format!("119.29.29.29#{}", encoded_iface)),
         y_str(&format!("1.1.1.1#{}", encoded_iface)),
     ];
-    let doh_servers = vec![
+    let proxy_server_doh = vec![
         y_str(&format!("https://223.5.5.5/dns-query#{}", encoded_iface)),
         y_str(&format!("https://1.12.12.12/dns-query#{}", encoded_iface)),
         y_str(&format!("https://1.1.1.1/dns-query#{}", encoded_iface)),
+    ];
+    let global_doh = vec![
+        y_str(&format!("https://1.1.1.1/dns-query#{}", encoded_iface)),
+        y_str(&format!("https://8.8.8.8/dns-query#{}", encoded_iface)),
     ];
 
     let mut dns = Mapping::new();
@@ -623,9 +703,9 @@ fn build_interface_dns_config(iface: &str) -> YamlValue {
     );
     dns.insert(
         y_str("proxy-server-nameserver"),
-        YamlValue::Sequence(doh_servers.clone()),
+        YamlValue::Sequence(proxy_server_doh),
     );
-    dns.insert(y_str("nameserver"), YamlValue::Sequence(doh_servers));
+    dns.insert(y_str("nameserver"), YamlValue::Sequence(global_doh));
     YamlValue::Mapping(dns)
 }
 
@@ -677,10 +757,19 @@ mod tests {
 
     #[test]
     fn test_generate_runtime_yaml_fixed_and_auto() {
+        let mut settings = AppSettings::default();
+        // 默认值应为自动绑定活跃物理网卡
+        assert_eq!(
+            settings.outbound_interface.as_deref(),
+            Some(OUTBOUND_INTERFACE_AUTO)
+        );
+        // 先验证显式跟随系统路由时不写 dns 与 interface-name
+        settings.outbound_interface = None;
+
         let cfg = AppConfig {
             nodes: sample_nodes(),
             subscriptions: vec![],
-            settings: AppSettings::default(),
+            settings,
             ports: vec![
                 PortMapping {
                     id: "p1".into(),
@@ -736,6 +825,7 @@ mod tests {
         assert!(gen.yaml.contains("username: demo"));
         assert!(gen.yaml.contains("listen: 0.0.0.0"));
         assert!(gen.yaml.contains("listen: 127.0.0.1"));
+        assert!(gen.yaml.contains("ipv6: false"));
         assert!(gen.yaml.contains("tun:\n  enable: false"));
         assert!(gen.yaml.contains("udp: false"));
         assert!(!gen.yaml.contains("udp: true"));
@@ -743,7 +833,21 @@ mod tests {
         // 验证未指定物理出站网卡时不生成 dns 段
         assert!(!gen.yaml.contains("\ndns:"));
 
-        // 验证指定物理出站网卡时自动写入节点的 interface-name 以及绑定该网卡的内置 DNS
+        // 验证默认 auto 模式能自动解析为探测到的物理网卡 en0
+        let mut cfg_auto = cfg.clone();
+        cfg_auto.settings.outbound_interface = Some(OUTBOUND_INTERFACE_AUTO.into());
+        let gen_auto = generate_runtime_yaml_with_detected_interface(
+            &cfg_auto,
+            "127.0.0.1:19999",
+            "abc",
+            Some("en0"),
+        )
+        .unwrap();
+        assert_eq!(gen_auto.resolved_outbound_interface.as_deref(), Some("en0"));
+        assert!(gen_auto.warnings.is_empty());
+        assert!(gen_auto.yaml.contains("interface-name: en0"));
+
+        // 验证指定物理出站网卡时自动写入节点的 interface-name 以及职责分离的内置 DNS
         let mut cfg_with_iface = cfg.clone();
         cfg_with_iface.settings.outbound_interface = Some("en0".into());
         let gen_iface = generate_runtime_yaml(&cfg_with_iface, "127.0.0.1:19999", "abc").unwrap();
@@ -758,6 +862,16 @@ mod tests {
         assert!(proxy_ns
             .iter()
             .any(|v| v.as_str() == Some("https://223.5.5.5/dns-query#en0")));
+        // 目标兜底 nameserver 不应包含国内阿里/腾讯 DNS，避免 DNS 泄漏
+        let general_ns = parsed_iface["dns"]["nameserver"]
+            .as_sequence()
+            .expect("应生成 nameserver");
+        assert!(general_ns
+            .iter()
+            .all(|v| !v.as_str().unwrap_or("").contains("223.5.5.5")));
+        assert!(general_ns
+            .iter()
+            .any(|v| v.as_str() == Some("https://1.1.1.1/dns-query#en0")));
 
         // 验证含空格的 Windows 网卡名在 DNS Fragment 中会做安全编码
         let mut cfg_win_iface = cfg.clone();
@@ -766,6 +880,37 @@ mod tests {
         assert!(gen_win
             .yaml
             .contains("https://223.5.5.5/dns-query#Ethernet%202"));
+
+        // 验证 WireGuard 节点自动加固 remote-dns-resolve 防止 L3 节点本地 DNS 泄漏
+        let mut cfg_wg = cfg_with_iface.clone();
+        cfg_wg.nodes.push(ProxyNode {
+            name: "WG 节点".into(),
+            protocol: "wireguard".into(),
+            server: "1.2.3.4".into(),
+            port: 51820,
+            subscription_id: "sub-1".into(),
+            raw_config: serde_json::json!({
+                "name": "WG 节点",
+                "type": "wireguard",
+                "server": "1.2.3.4",
+                "port": 51820,
+                "ip": "10.0.0.2",
+                "private-key": "test",
+                "public-key": "test"
+            }),
+            delay_ms: None,
+            delay_status: DelayStatus::Untested,
+        });
+        let gen_wg = generate_runtime_yaml(&cfg_wg, "127.0.0.1:19999", "abc").unwrap();
+        let parsed_wg: YamlValue = serde_yaml::from_str(&gen_wg.yaml).unwrap();
+        let wg_node = parsed_wg["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some("WG 节点"))
+            .unwrap();
+        assert_eq!(wg_node["remote-dns-resolve"].as_bool(), Some(true));
+        assert!(wg_node["dns"].as_sequence().unwrap().len() >= 2);
     }
 
     #[test]

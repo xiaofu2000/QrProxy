@@ -14,7 +14,10 @@ import {
   OUTLINE_BUTTON_STYLE,
   SURFACE_STYLE,
 } from '../components/uiStyles';
-import type { SettingsTextField } from '../models/settingsForm';
+import {
+  OUTBOUND_INTERFACE_AUTO,
+  type SettingsTextField,
+} from '../models/settingsForm';
 import type { CloseBehavior, ThemeMode } from '../models/types';
 import type {
   SettingsSaveStatus,
@@ -104,6 +107,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
       }
     },
   });
+
+  const primaryPhysical = vm.networkInterfaces.find((i) => !i.isVirtual) ?? null;
 
   const kernelSummary =
     kernel.state === 'running'
@@ -274,7 +279,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               className={MONO_FIELD_CLASS}
               style={FIELD_STYLE}
             >
-              <option value="">默认（跟随系统路由，不强制绑定网卡）</option>
+              <option value={OUTBOUND_INTERFACE_AUTO}>
+                自动选择活跃物理网卡（推荐
+                {primaryPhysical
+                  ? `，当前：${primaryPhysical.name} · ${primaryPhysical.ip}`
+                  : ''}
+                ）
+              </option>
+              <option value="">跟随系统路由（不绑定网卡）</option>
               {vm.networkInterfaces.map((iface) => (
                 <option key={iface.name} value={iface.name}>
                   {iface.name} ({iface.ip})
@@ -282,6 +294,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 </option>
               ))}
               {settings.outboundInterface &&
+                settings.outboundInterface !== OUTBOUND_INTERFACE_AUTO &&
                 !vm.networkInterfaces.some(
                   (i) => i.name === settings.outboundInterface,
                 ) && (
@@ -294,9 +307,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               className="mt-1.5 text-[12px]"
               style={{ color: 'var(--text-muted)' }}
             >
-              若本机同时开启了其他全局 VPN，可选择物理网卡（如 Mac Wi-Fi 的{' '}
+              默认自动绑定活跃物理网卡（如 Mac Wi-Fi 的{' '}
               <code className="font-mono-tabular">en0</code>
-              ）让节点直连宽带出站，避免套娃断流。
+              ），并自动启用走该网卡的加密 DNS 解析节点域名，与本机其他全局 VPN 彻底隔离不套娃。
             </p>
           </div>
 
@@ -316,7 +329,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
                 style={{ color: 'var(--text-muted)' }}
               >
                 默认关闭（<code className="font-mono-tabular">udp: false</code>
-                ），仅转发 TCP 流量，配合 antify 等场景更干净
+                ），仅转发 TCP 流量，防止代理端口转发 UDP/WebRTC，配合指纹浏览器等场景更干净
               </div>
             </div>
             <Switch
@@ -501,11 +514,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
         >
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
-            <strong>不修改系统设置：</strong>
-            内核配置已显式锁死{' '}
-            <code className="font-mono-tabular">tun.enable: false</code> 与{' '}
+            <strong>零系统侵入与防泄漏原则：</strong>
+            内核显式锁死{' '}
+            <code className="font-mono-tabular">tun.enable: false</code>、
+            <code className="font-mono-tabular">ipv6: false</code>、
+            <code className="font-mono-tabular">udp: false</code> 与{' '}
             <code className="font-mono-tabular">MATCH,REJECT</code>
-            ，绝不改动系统全局代理，也不安装虚拟网卡；退出软件后内核自动终止，电脑立即恢复原样。
+            ，绝不改动系统代理也不安装虚拟网卡；配合浏览器/指纹浏览器时优先使用{' '}
+            <code className="font-mono-tabular">HTTP</code> 或{' '}
+            <code className="font-mono-tabular">SOCKS5h</code>（远程 DNS）并在浏览器侧开启 WebRTC 保护，可避免本地 DNS 与 WebRTC 泄漏。
           </div>
         </section>
       </div>

@@ -129,7 +129,7 @@ export function buildProxyAddress(
   options?: {
     useLanIp?: boolean;
     lanIp?: string | null;
-    scheme?: 'none' | 'http' | 'socks5';
+    scheme?: 'none' | 'http' | 'socks5' | 'socks5h';
   },
 ): string {
   const host =
@@ -147,7 +147,12 @@ export function buildProxyAddress(
     return `${host}:${mapping.port}`;
   }
 
-  const prefix = scheme === 'socks5' ? 'socks5://' : 'http://';
+  const prefix =
+    scheme === 'socks5h'
+      ? 'socks5h://'
+      : scheme === 'socks5'
+        ? 'socks5://'
+        : 'http://';
   if (hasAuth) {
     const user = encodeURIComponent(mapping.username!.trim());
     const pass = encodeURIComponent(mapping.password!);

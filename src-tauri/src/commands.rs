@@ -751,16 +751,7 @@ pub async fn delete_subscription(
         config.subscriptions.retain(|s| s.id != subscription_id);
         config.nodes.retain(|n| n.subscription_id != subscription_id);
 
-        // 若任意启用端口（含链式代理任一跳）依赖的节点已被删除，自动停用避免内核重载报错
-        let remaining_nodes = config.nodes.clone();
-        for port in &mut config.ports {
-            if port.enabled {
-                let hops = port.effective_hops();
-                if validate_chain_hops(&hops, &remaining_nodes).is_err() {
-                    port.enabled = false;
-                }
-            }
-        }
+        disable_ports_with_invalid_hops(&mut config);
 
         state.storage.save_config(&config)?;
         (sub_name, config.clone())
@@ -770,6 +761,37 @@ pub async fn delete_subscription(
         .mihomo
         .push_log("info", "app", format!("已删除订阅「{}」", removed_name))
         .await;
+
+    let status = state.mihomo.get_status().await;
+    if status.state == KernelState::Running {
+        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
+    }
+
+    build_snapshot(&state).await
+}
+
+/// 删除单个节点（主要用于手动 / 快捷导入的节点），并停用依赖该节点的端口
+#[tauri::command]
+pub async fn delete_node(
+    state: State<'_, AppState>,
+    node_name: String,
+) -> Result<AppSnapshot, String> {
+    let (disabled_count, snapshot_cfg) = {
+        let mut config = state.config.lock().await;
+        let disabled = remove_node_from_config(&mut config, &node_name)?;
+        state.storage.save_config(&config)?;
+        (disabled, config.clone())
+    };
+
+    let message = if disabled_count > 0 {
+        format!(
+            "已删除节点「{}」，并停用了 {} 个依赖该节点的端口",
+            node_name, disabled_count
+        )
+    } else {
+        format!("已删除节点「{}」", node_name)
+    };
+    state.mihomo.push_log("info", "app", message).await;
 
     let status = state.mihomo.get_status().await;
     if status.state == KernelState::Running {
@@ -1010,10 +1032,286 @@ async fn sync_kernel_after_config_change(
     Ok(())
 }
 
+/// 辅助：从配置中移除单个节点，同步所属来源的节点数并停用依赖该节点的端口
+///
+/// 非远程来源（手动导入组 / 快捷导入组）删空后连同来源条目一起移除；远程订阅删空也保留条目。
+/// 端口中引用的节点名保持不变，便于前端提示「节点已移除」并引导重选。返回被停用的端口数量。
+fn remove_node_from_config(config: &mut AppConfig, node_name: &str) -> Result<usize, String> {
+    let idx = config
+        .nodes
+        .iter()
+        .position(|n| n.name == node_name)
+        .ok_or_else(|| format!("未找到要删除的节点「{}」", node_name))?;
+    let removed = config.nodes.remove(idx);
+
+    // 与快捷导入一致：按剩余节点重新统计所属来源的节点数
+    let sub_id = removed.subscription_id;
+    let remaining_count = config
+        .nodes
+        .iter()
+        .filter(|n| n.subscription_id == sub_id)
+        .count();
+    if let Some(pos) = config.subscriptions.iter().position(|s| s.id == sub_id) {
+        if remaining_count == 0 && config.subscriptions[pos].url.trim().is_empty() {
+            config.subscriptions.remove(pos);
+        } else {
+            config.subscriptions[pos].node_count = remaining_count;
+        }
+    }
+
+    Ok(disable_ports_with_invalid_hops(config))
+}
+
+/// 辅助：若任意启用端口（含链式代理任一跳）依赖的节点已被删除，自动停用避免内核重载报错
+///
+/// 返回本次被停用的端口数量。
+fn disable_ports_with_invalid_hops(config: &mut AppConfig) -> usize {
+    let mut disabled = 0usize;
+    for port in &mut config.ports {
+        if port.enabled {
+            let hops = port.effective_hops();
+            if validate_chain_hops(&hops, &config.nodes).is_err() {
+                port.enabled = false;
+                disabled += 1;
+            }
+        }
+    }
+    disabled
+}
+
 /// 辅助：从订阅 URL 推导默认展示名称
 fn derive_name_from_url(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .unwrap_or_else(|| "机场订阅".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const MANUAL_SUB: &str = "manual-1";
+    const QUICK_SUB: &str = "quick-landing";
+    const REMOTE_SUB: &str = "remote-1";
+
+    fn node(name: &str, sub_id: &str, port: u16) -> ProxyNode {
+        ProxyNode {
+            name: name.to_string(),
+            protocol: "socks5".to_string(),
+            server: "127.0.0.1".to_string(),
+            port,
+            subscription_id: sub_id.to_string(),
+            raw_config: json!({
+                "name": name,
+                "type": "socks5",
+                "server": "127.0.0.1",
+                "port": port
+            }),
+            delay_ms: None,
+            delay_status: DelayStatus::Untested,
+        }
+    }
+
+    fn subscription(id: &str, url: &str, node_count: usize) -> Subscription {
+        Subscription {
+            id: id.to_string(),
+            name: id.to_string(),
+            url: url.to_string(),
+            updated_at: None,
+            node_count,
+            traffic: None,
+            last_error: None,
+        }
+    }
+
+    fn fixed_hop(name: &str) -> ChainHop {
+        ChainHop {
+            mode: PortMode::Fixed,
+            node_name: Some(name.to_string()),
+            region_filter: None,
+        }
+    }
+
+    /// 构造端口映射：hops 长度为 1 时为单跳，长度 2-3 时为链式代理
+    fn port(id: &str, port_num: u16, enabled: bool, hops: Vec<ChainHop>) -> PortMapping {
+        let exit = hops.last().cloned().unwrap();
+        PortMapping {
+            id: id.to_string(),
+            port: port_num,
+            name: String::new(),
+            enabled,
+            mode: exit.mode,
+            node_name: exit.node_name,
+            region_filter: exit.region_filter,
+            chain_hops: hops,
+            allow_lan: false,
+            auth_enabled: false,
+            username: None,
+            password: None,
+        }
+    }
+
+    /// 测试用配置：手动导入组 2 个节点、快捷导入组 1 个节点、远程订阅 1 个节点
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            nodes: vec![
+                node("手动 A", MANUAL_SUB, 10801),
+                node("手动 B", MANUAL_SUB, 10802),
+                node("住宅 IP", QUICK_SUB, 10803),
+                node("机场 香港 01", REMOTE_SUB, 10804),
+            ],
+            subscriptions: vec![
+                subscription(MANUAL_SUB, "", 2),
+                subscription(QUICK_SUB, "", 1),
+                subscription(REMOTE_SUB, "https://example.com/sub", 1),
+            ],
+            ports: vec![],
+            settings: AppSettings::default(),
+        }
+    }
+
+    fn find_port<'a>(config: &'a AppConfig, id: &str) -> &'a PortMapping {
+        config.ports.iter().find(|p| p.id == id).unwrap()
+    }
+
+    #[test]
+    fn test_remove_node_removes_node_and_updates_count() {
+        let mut cfg = sample_config();
+        remove_node_from_config(&mut cfg, "手动 A").unwrap();
+
+        assert!(!cfg.nodes.iter().any(|n| n.name == "手动 A"));
+        assert_eq!(cfg.nodes.len(), 3);
+        let manual = cfg
+            .subscriptions
+            .iter()
+            .find(|s| s.id == MANUAL_SUB)
+            .unwrap();
+        assert_eq!(manual.node_count, 1);
+        // 其他来源不受影响
+        assert_eq!(cfg.subscriptions.len(), 3);
+        let remote = cfg
+            .subscriptions
+            .iter()
+            .find(|s| s.id == REMOTE_SUB)
+            .unwrap();
+        assert_eq!(remote.node_count, 1);
+    }
+
+    #[test]
+    fn test_remove_last_node_of_local_source_removes_source() {
+        let mut cfg = sample_config();
+        remove_node_from_config(&mut cfg, "手动 A").unwrap();
+        remove_node_from_config(&mut cfg, "手动 B").unwrap();
+        assert!(!cfg.subscriptions.iter().any(|s| s.id == MANUAL_SUB));
+
+        remove_node_from_config(&mut cfg, "住宅 IP").unwrap();
+        assert!(!cfg.subscriptions.iter().any(|s| s.id == QUICK_SUB));
+
+        assert_eq!(cfg.subscriptions.len(), 1);
+        assert_eq!(cfg.nodes.len(), 1);
+    }
+
+    #[test]
+    fn test_remove_last_node_of_remote_source_keeps_source() {
+        let mut cfg = sample_config();
+        remove_node_from_config(&mut cfg, "机场 香港 01").unwrap();
+
+        let remote = cfg
+            .subscriptions
+            .iter()
+            .find(|s| s.id == REMOTE_SUB)
+            .expect("远程订阅删空后应保留条目");
+        assert_eq!(remote.node_count, 0);
+        assert!(!cfg.nodes.iter().any(|n| n.subscription_id == REMOTE_SUB));
+    }
+
+    #[test]
+    fn test_remove_node_disables_dependent_single_hop_port() {
+        let mut cfg = sample_config();
+        cfg.ports = vec![port("p1", 8001, true, vec![fixed_hop("手动 A")])];
+
+        let disabled = remove_node_from_config(&mut cfg, "手动 A").unwrap();
+
+        assert_eq!(disabled, 1);
+        let p1 = find_port(&cfg, "p1");
+        assert!(!p1.enabled);
+        // 端口中引用的节点名保持不变，供前端提示重选
+        assert_eq!(p1.node_name.as_deref(), Some("手动 A"));
+        assert_eq!(p1.chain_hops[0].node_name.as_deref(), Some("手动 A"));
+    }
+
+    #[test]
+    fn test_remove_node_disables_dependent_chain_ports() {
+        let mut cfg = sample_config();
+        cfg.ports = vec![
+            // 被删节点作为前置中转
+            port(
+                "relay",
+                8001,
+                true,
+                vec![fixed_hop("手动 A"), fixed_hop("住宅 IP")],
+            ),
+            // 被删节点作为最终落地
+            port(
+                "landing",
+                8002,
+                true,
+                vec![fixed_hop("机场 香港 01"), fixed_hop("手动 A")],
+            ),
+        ];
+
+        let disabled = remove_node_from_config(&mut cfg, "手动 A").unwrap();
+
+        assert_eq!(disabled, 2);
+        let relay = find_port(&cfg, "relay");
+        assert!(!relay.enabled);
+        assert_eq!(relay.chain_hops[0].node_name.as_deref(), Some("手动 A"));
+        let landing = find_port(&cfg, "landing");
+        assert!(!landing.enabled);
+        assert_eq!(landing.chain_hops[1].node_name.as_deref(), Some("手动 A"));
+        assert_eq!(landing.node_name.as_deref(), Some("手动 A"));
+    }
+
+    #[test]
+    fn test_remove_node_keeps_unrelated_and_already_disabled_ports() {
+        let mut cfg = sample_config();
+        cfg.ports = vec![
+            port("single", 8001, true, vec![fixed_hop("手动 B")]),
+            port(
+                "chain",
+                8002,
+                true,
+                vec![fixed_hop("机场 香港 01"), fixed_hop("住宅 IP")],
+            ),
+            port("off-dep", 8003, false, vec![fixed_hop("手动 A")]),
+            port("off-other", 8004, false, vec![fixed_hop("手动 B")]),
+        ];
+
+        let disabled = remove_node_from_config(&mut cfg, "手动 A").unwrap();
+
+        assert_eq!(disabled, 0);
+        assert!(find_port(&cfg, "single").enabled);
+        assert!(find_port(&cfg, "chain").enabled);
+        assert!(!find_port(&cfg, "off-dep").enabled);
+        assert!(!find_port(&cfg, "off-other").enabled);
+        assert_eq!(
+            find_port(&cfg, "off-dep").node_name.as_deref(),
+            Some("手动 A")
+        );
+    }
+
+    #[test]
+    fn test_remove_missing_node_returns_error_without_changes() {
+        let mut cfg = sample_config();
+        cfg.ports = vec![port("p1", 8001, true, vec![fixed_hop("手动 A")])];
+
+        let err = remove_node_from_config(&mut cfg, "不存在的节点").unwrap_err();
+
+        assert!(err.contains("不存在的节点"));
+        assert_eq!(cfg.nodes.len(), 4);
+        assert_eq!(cfg.subscriptions.len(), 3);
+        assert!(find_port(&cfg, "p1").enabled);
+    }
 }

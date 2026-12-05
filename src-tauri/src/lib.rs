@@ -90,6 +90,7 @@ pub fn run() {
             commands::import_manual_nodes,
             commands::quick_import_landing_node,
             commands::delete_subscription,
+            commands::delete_node,
             commands::test_node_delay,
             commands::test_all_nodes_delay,
             commands::test_port_delay,

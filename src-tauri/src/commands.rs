@@ -873,14 +873,16 @@ pub async fn update_settings(
 ) -> Result<AppSnapshot, String> {
     let (need_restart, need_reload, snapshot_cfg) = {
         let mut config = state.config.lock().await;
-        let path_changed = config.settings.mihomo_path != settings.mihomo_path;
-        let test_changed = config.settings.speed_test_url != settings.speed_test_url
-            || config.settings.auto_test_interval_sec != settings.auto_test_interval_sec
+        // 切换内核路径、出站物理网卡或 UDP 开关时需要完整重启内核，
+        // 以断开残留旧连接（如旧 VPN 虚拟网卡上的长连接）并清空 DNS 缓存
+        let need_restart = config.settings.mihomo_path != settings.mihomo_path
             || config.settings.outbound_interface != settings.outbound_interface
             || config.settings.enable_udp != settings.enable_udp;
+        let need_reload = config.settings.speed_test_url != settings.speed_test_url
+            || config.settings.auto_test_interval_sec != settings.auto_test_interval_sec;
         config.settings = settings;
         state.storage.save_config(&config)?;
-        (path_changed, test_changed, config.clone())
+        (need_restart, need_reload, config.clone())
     };
 
     state.mihomo.push_log("info", "app", "已保存应用设置").await;

@@ -1,8 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde_yaml::{Mapping, Value as YamlValue};
 
 use crate::models::{AppConfig, ChainHop, PortMapping, PortMode, ProxyNode};
+
+/// DNS URL Fragment（`#<网卡名>`）中需要百分号编码的字符集，兼容 Windows 含空格或中文的网卡名
+const DNS_FRAGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'#')
+    .add(b'&')
+    .add(b'=')
+    .add(b'%')
+    .add(b'?');
 
 /// 允许的最大链式跳数（前置中转 -> 中转 -> 最终落地）
 const MAX_CHAIN_HOPS: usize = 3;
@@ -285,6 +295,12 @@ pub fn generate_runtime_yaml(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    // 若指定了物理出站网卡（如 en0），同步启用绑定该网卡的内置 DNS 解析节点域名，
+    // 避免系统 DNS 被其他全局 VPN（如小火箭 TUN）劫持返回 FakeIP 导致直出断流
+    if let Some(iface) = outbound_interface {
+        root.insert(y_str("dns"), build_interface_dns_config(iface));
+    }
 
     // 1. 转换全部基础代理节点（若设置了物理出站网卡 en0，仅绑定在基础直出节点上）
     let mut proxies_seq: Vec<YamlValue> = Vec::with_capacity(config.nodes.len());
@@ -579,6 +595,40 @@ fn build_port_listener(mapping: &PortMapping, group_name: &str, enable_udp: bool
     YamlValue::Mapping(listener)
 }
 
+/// 为指定物理网卡生成内置 DNS 配置（仅用于内核内部解析域名，不监听本地 DNS 端口）
+///
+/// 全部采用纯 IP 的加密 DoH（`https://...#<网卡名>`）作为节点域名与默认解析器，
+/// 既绕开本机其他 VPN 的 FakeIP 劫持，也避免明文 UDP 53 解析被干扰，且兼容国内外网络。
+fn build_interface_dns_config(iface: &str) -> YamlValue {
+    let encoded_iface = utf8_percent_encode(iface, DNS_FRAGMENT_ENCODE_SET).to_string();
+
+    let default_servers = vec![
+        y_str(&format!("223.5.5.5#{}", encoded_iface)),
+        y_str(&format!("119.29.29.29#{}", encoded_iface)),
+        y_str(&format!("1.1.1.1#{}", encoded_iface)),
+    ];
+    let doh_servers = vec![
+        y_str(&format!("https://223.5.5.5/dns-query#{}", encoded_iface)),
+        y_str(&format!("https://1.12.12.12/dns-query#{}", encoded_iface)),
+        y_str(&format!("https://1.1.1.1/dns-query#{}", encoded_iface)),
+    ];
+
+    let mut dns = Mapping::new();
+    dns.insert(y_str("enable"), YamlValue::Bool(true));
+    dns.insert(y_str("ipv6"), YamlValue::Bool(false));
+    dns.insert(y_str("enhanced-mode"), y_str("redir-host"));
+    dns.insert(
+        y_str("default-nameserver"),
+        YamlValue::Sequence(default_servers),
+    );
+    dns.insert(
+        y_str("proxy-server-nameserver"),
+        YamlValue::Sequence(doh_servers.clone()),
+    );
+    dns.insert(y_str("nameserver"), YamlValue::Sequence(doh_servers));
+    YamlValue::Mapping(dns)
+}
+
 fn y_str(s: &str) -> YamlValue {
     YamlValue::String(s.to_string())
 }
@@ -690,11 +740,32 @@ mod tests {
         assert!(gen.yaml.contains("udp: false"));
         assert!(!gen.yaml.contains("udp: true"));
 
-        // 验证指定物理出站网卡时自动写入节点的 interface-name
+        // 验证未指定物理出站网卡时不生成 dns 段
+        assert!(!gen.yaml.contains("\ndns:"));
+
+        // 验证指定物理出站网卡时自动写入节点的 interface-name 以及绑定该网卡的内置 DNS
         let mut cfg_with_iface = cfg.clone();
         cfg_with_iface.settings.outbound_interface = Some("en0".into());
         let gen_iface = generate_runtime_yaml(&cfg_with_iface, "127.0.0.1:19999", "abc").unwrap();
         assert!(gen_iface.yaml.contains("interface-name: en0"));
+        let parsed_iface: YamlValue = serde_yaml::from_str(&gen_iface.yaml).unwrap();
+        assert_eq!(parsed_iface["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(parsed_iface["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert!(parsed_iface["dns"].get("listen").is_none());
+        let proxy_ns = parsed_iface["dns"]["proxy-server-nameserver"]
+            .as_sequence()
+            .expect("应生成 proxy-server-nameserver");
+        assert!(proxy_ns
+            .iter()
+            .any(|v| v.as_str() == Some("https://223.5.5.5/dns-query#en0")));
+
+        // 验证含空格的 Windows 网卡名在 DNS Fragment 中会做安全编码
+        let mut cfg_win_iface = cfg.clone();
+        cfg_win_iface.settings.outbound_interface = Some("Ethernet 2".into());
+        let gen_win = generate_runtime_yaml(&cfg_win_iface, "127.0.0.1:19999", "abc").unwrap();
+        assert!(gen_win
+            .yaml
+            .contains("https://223.5.5.5/dns-query#Ethernet%202"));
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { detectImportContent } from '../models/importDetect';
 import type { AppConfig, AppSnapshot, PushToast } from '../models/types';
 import { extractErrorMessage, tauriBridge } from '../services/tauriBridge';
 
-export interface UseImportViewModelParams {
+interface UseImportViewModelParams {
   /** 弹窗是否打开（由 useAppViewModel.importOpen 驱动） */
   open: boolean;
   /** 关闭弹窗（导入成功后也应调用） */
@@ -14,7 +14,7 @@ export interface UseImportViewModelParams {
 }
 
 /** 住宅 IP / 落地代理的协议 */
-export type LandingProtocol = 'socks5' | 'http';
+type LandingProtocol = 'socks5' | 'http';
 
 /**
  * 根据导入前后的来源列表，描述这次新增了什么（用于成功提示）

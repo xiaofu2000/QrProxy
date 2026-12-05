@@ -15,7 +15,7 @@ interface UseSubscriptionsViewModelParams {
 }
 
 /** 待确认删除的来源 */
-export interface PendingSourceRemoval {
+interface PendingSourceRemoval {
   subscription: Subscription;
   /** 该来源当前实际拥有的节点数 */
   nodeCount: number;
@@ -138,7 +138,6 @@ export function useSubscriptionsViewModel({
   );
 
   return {
-    subscriptions: config.subscriptions,
     sidebarSummary,
     hasRemote,
     refreshingIds,

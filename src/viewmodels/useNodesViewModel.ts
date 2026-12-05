@@ -17,8 +17,6 @@ import type {
 } from '../models/types';
 import { extractErrorMessage, tauriBridge } from '../services/tauriBridge';
 
-export type { NodeSortMode } from '../models/nodeGroups';
-
 interface UseNodesViewModelParams {
   config: AppConfig;
   kernel: KernelStatus;
@@ -33,7 +31,7 @@ interface UseNodesViewModelParams {
 }
 
 /** 待确认删除的单个节点 */
-export interface PendingNodeDelete {
+interface PendingNodeDelete {
   node: ProxyNode;
   /** 受影响端口的展示文本（「8888 · 备注」） */
   affectedPorts: string[];
@@ -81,12 +79,16 @@ export function useNodesViewModel({
     setCollapsedIds((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
   }, []);
 
+  /** 测速前确认内核在运行；未运行时提示并返回 false */
+  const ensureKernelRunning = useCallback(() => {
+    if (kernel.state === 'running') return true;
+    pushToast('warn', '内核未运行，先在右上角启动内核再测速');
+    return false;
+  }, [kernel.state, pushToast]);
+
   const testSingleNode = useCallback(
     async (nodeName: string) => {
-      if (kernel.state !== 'running') {
-        pushToast('warn', '内核未运行，先在右上角启动内核再测速');
-        return;
-      }
+      if (!ensureKernelRunning()) return;
       setTestingNames((prev) => ({ ...prev, [nodeName]: true }));
       try {
         const updated = await tauriBridge.testNodeDelay(nodeName);
@@ -97,7 +99,7 @@ export function useNodesViewModel({
         setTestingNames((prev) => ({ ...prev, [nodeName]: false }));
       }
     },
-    [kernel.state, pushToast, updateSingleNodeInConfig],
+    [ensureKernelRunning, pushToast, updateSingleNodeInConfig],
   );
 
   const testAllNodes = useCallback(async () => {
@@ -105,10 +107,7 @@ export function useNodesViewModel({
       pushToast('info', '当前暂无可测速节点');
       return;
     }
-    if (kernel.state !== 'running') {
-      pushToast('warn', '内核未运行，先在右上角启动内核再测速');
-      return;
-    }
+    if (!ensureKernelRunning()) return;
     setTestingAll(true);
     try {
       const updated = await tauriBridge.testAllNodesDelay();
@@ -120,7 +119,7 @@ export function useNodesViewModel({
     } finally {
       setTestingAll(false);
     }
-  }, [config.nodes.length, kernel.state, pushToast, updateNodesInConfig]);
+  }, [config.nodes.length, ensureKernelRunning, pushToast, updateNodesInConfig]);
 
   /** 点击节点行的删除按钮：先弹确认框说明影响 */
   const requestDeleteNode = useCallback(

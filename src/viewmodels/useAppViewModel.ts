@@ -50,7 +50,6 @@ export function useAppViewModel() {
   const [dataDir, setDataDir] = useState<string>('');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeTab, setActiveTab] = useState<NavTab>('ports');
-  const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pendingBindNode, setPendingBindNode] = useState<string | null>(null);
   const [kernelBusy, setKernelBusy] = useState(false);
@@ -117,10 +116,6 @@ export function useAppViewModel() {
         if (active) {
           pushToast('error', `初始化应用失败：${extractErrorMessage(err)}`);
         }
-      } finally {
-        if (active) {
-          setInitialLoading(false);
-        }
       }
 
       try {
@@ -184,7 +179,7 @@ export function useAppViewModel() {
     };
   }, [kernel.state]);
 
-  /** 从节点页快速跳转到端口页并打开新建弹窗预填节点 */
+  /** 从节点页快速跳转到端口页，并打开编辑抽屉新建端口、预填该节点 */
   const requestBindPortForNode = useCallback((nodeName: string) => {
     setPendingBindNode(nodeName);
     setActiveTab('ports');
@@ -194,45 +189,42 @@ export function useAppViewModel() {
     setPendingBindNode(null);
   }, []);
 
+  /** 内核启停的共用流程：请求期间置 kernelBusy，成功后更新内核状态并提示，失败提示错误 */
+  const runKernelAction = useCallback(
+    async (
+      action: () => Promise<KernelStatus>,
+      successKind: ToastItem['kind'],
+      successMessage: string,
+    ) => {
+      setKernelBusy(true);
+      try {
+        const st = await action();
+        setKernel(st);
+        pushToast(successKind, successMessage);
+      } catch (err) {
+        pushToast('error', extractErrorMessage(err));
+      } finally {
+        setKernelBusy(false);
+      }
+    },
+    [pushToast],
+  );
+
   /** 启动内核（顶栏状态按钮与端口页横幅共用） */
-  const startKernel = useCallback(async () => {
-    setKernelBusy(true);
-    try {
-      const st = await tauriBridge.startKernel();
-      setKernel(st);
-      pushToast('success', 'mihomo 内核已启动');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setKernelBusy(false);
-    }
-  }, [pushToast]);
+  const startKernel = useCallback(
+    () => runKernelAction(tauriBridge.startKernel, 'success', 'mihomo 内核已启动'),
+    [runKernelAction],
+  );
 
-  const stopKernel = useCallback(async () => {
-    setKernelBusy(true);
-    try {
-      const st = await tauriBridge.stopKernel();
-      setKernel(st);
-      pushToast('info', 'mihomo 内核已停止，全部端口已释放');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setKernelBusy(false);
-    }
-  }, [pushToast]);
+  const stopKernel = useCallback(
+    () => runKernelAction(tauriBridge.stopKernel, 'info', 'mihomo 内核已停止，全部端口已释放'),
+    [runKernelAction],
+  );
 
-  const restartKernel = useCallback(async () => {
-    setKernelBusy(true);
-    try {
-      const st = await tauriBridge.restartKernel();
-      setKernel(st);
-      pushToast('success', 'mihomo 内核已重启');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setKernelBusy(false);
-    }
-  }, [pushToast]);
+  const restartKernel = useCallback(
+    () => runKernelAction(tauriBridge.restartKernel, 'success', 'mihomo 内核已重启'),
+    [runKernelAction],
+  );
 
   /** 打开/关闭全局唯一的「导入节点」弹窗（节点页与节点选择器共用） */
   const openImport = useCallback(() => setImportOpen(true), []);
@@ -245,18 +237,15 @@ export function useAppViewModel() {
   return {
     config,
     kernel,
-    setKernel,
     portStats,
     dataDir,
     logs,
     activeTab,
     setActiveTab,
-    initialLoading,
     toasts,
     pushToast,
     dismissToast,
     applySnapshot,
-    reloadSnapshot,
     updateNodesInConfig,
     updateSingleNodeInConfig,
     pendingBindNode,

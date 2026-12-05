@@ -55,12 +55,12 @@ export interface PortRowViewModel extends PortRowModel {
 }
 
 /** 统一节点选择器的打开目标 */
-export type PickerTarget =
+type PickerTarget =
   | { source: 'row'; portId: string; hopIndex: number }
   | { source: 'editor'; action: 'replace' | 'insert'; index: number };
 
 /** 正在打开的节点选择器：目标 + 标题、限制等上下文 */
-export interface PickerState extends PickerMeta {
+interface PickerState extends PickerMeta {
   target: PickerTarget;
 }
 

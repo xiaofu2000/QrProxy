@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,7 +20,8 @@ use crate::config_gen::{
     listener_name_for_port,
 };
 use crate::models::{
-    AppConfig, DelayStatus, KernelState, KernelStatus, LogEntry, PortMode, PortRuntimeStats,
+    AppConfig, DelayStatus, KernelState, KernelStatus, LogEntry, PortMapping, PortMode,
+    PortRuntimeStats,
 };
 use crate::port_check::{detect_lan_ip, find_free_local_port};
 use crate::storage::StorageManager;
@@ -107,23 +108,15 @@ impl MihomoManager {
 
     /// 写入一条日志并向前端推送事件
     pub async fn push_log(&self, level: &str, source: &str, message: impl Into<String>) {
-        let entry = LogEntry {
-            id: self.log_seq.fetch_add(1, Ordering::Relaxed),
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            level: level.to_string(),
-            source: source.to_string(),
-            message: message.into(),
-        };
-
-        {
-            let mut logs = self.logs.lock().await;
-            if logs.len() >= MAX_LOG_ENTRIES {
-                logs.pop_front();
-            }
-            logs.push_back(entry.clone());
-        }
-
-        let _ = self.app_handle.emit("app-log", &entry);
+        append_log(
+            &self.logs,
+            &self.log_seq,
+            &self.app_handle,
+            level,
+            source,
+            message.into(),
+        )
+        .await;
     }
 
     /// 读取当前内存中的所有日志
@@ -165,7 +158,7 @@ impl MihomoManager {
     }
 
     /// 自动探测 mihomo 可执行文件路径
-    pub fn resolve_binary(&self, custom_path: Option<&str>) -> Option<PathBuf> {
+    fn resolve_binary(&self, custom_path: Option<&str>) -> Option<PathBuf> {
         // 1. 用户在设置中指定的自定义路径
         if let Some(raw) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(raw);
@@ -332,10 +325,9 @@ impl MihomoManager {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000);
 
-        let mut child = cmd.spawn().map_err(|e| {
-            let msg = format!("启动 mihomo 进程失败：{}", e);
-            msg
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 mihomo 进程失败：{}", e))?;
 
         let pid = child.id();
 
@@ -597,8 +589,15 @@ impl MihomoManager {
         timeout_ms: u32,
     ) -> Result<Option<u32>, String> {
         let (ctrl_addr, secret) = self.require_running_api().await?;
-        self.query_single_delay(&ctrl_addr, &secret, node_name, test_url, timeout_ms)
-            .await
+        Ok(query_delay_raw(
+            &self.http_client,
+            &ctrl_addr,
+            &secret,
+            node_name,
+            test_url,
+            timeout_ms,
+        )
+        .await)
     }
 
     /// 并发测试多个节点延迟（限制并发数避免瞬时打开过多连接）
@@ -659,30 +658,7 @@ impl MihomoManager {
             .collect();
 
         if !is_running {
-            return config
-                .ports
-                .iter()
-                .map(|p| {
-                    let hops = p.effective_hops();
-                    let active_chain: Vec<String> = hops
-                        .iter()
-                        .map(|h| h.node_name.clone().unwrap_or_default())
-                        .collect();
-                    let active_node = hops.last().and_then(|h| h.node_name.clone());
-                    PortRuntimeStats {
-                        port_id: p.id.clone(),
-                        port: p.port,
-                        active_node,
-                        active_chain,
-                        delay_ms: None,
-                        delay_status: DelayStatus::Untested,
-                        upload_bps: 0,
-                        download_bps: 0,
-                        total_bps: 0,
-                        active_connections: 0,
-                    }
-                })
-                .collect();
+            return config.ports.iter().map(idle_port_stats).collect();
         }
 
         let (Some(ctrl_addr), Some(secret)) = (ctrl_addr, secret) else {
@@ -721,26 +697,10 @@ impl MihomoManager {
             .ports
             .iter()
             .map(|p| {
-                let hops = p.effective_hops();
                 if !p.enabled {
-                    let active_chain: Vec<String> = hops
-                        .iter()
-                        .map(|h| h.node_name.clone().unwrap_or_default())
-                        .collect();
-                    let active_node = hops.last().and_then(|h| h.node_name.clone());
-                    return PortRuntimeStats {
-                        port_id: p.id.clone(),
-                        port: p.port,
-                        active_node,
-                        active_chain,
-                        delay_ms: None,
-                        delay_status: DelayStatus::Untested,
-                        upload_bps: 0,
-                        download_bps: 0,
-                        total_bps: 0,
-                        active_connections: 0,
-                    };
+                    return idle_port_stats(p);
                 }
+                let hops = p.effective_hops();
 
                 let is_chain = hops.len() > 1;
                 let (active_node, active_chain, delay_ms, delay_status) = if is_chain {
@@ -766,13 +726,7 @@ impl MihomoManager {
                     let (d_ms, d_status) = chain_proxy
                         .as_deref()
                         .and_then(|name| extract_proxy_history_delay(proxies_obj, name))
-                        .map(|ms| {
-                            if ms > 0 {
-                                (Some(ms), DelayStatus::Ok)
-                            } else {
-                                (None, DelayStatus::Timeout)
-                            }
-                        })
+                        .map(history_delay_entry)
                         .or_else(|| chain_delays_snapshot.get(&p.port).cloned())
                         .unwrap_or((None, DelayStatus::Untested));
 
@@ -794,18 +748,9 @@ impl MihomoManager {
                     let (d_ms, d_status) = active
                         .as_deref()
                         .map(|node_name| {
-                            if let Some(live_delay) =
-                                extract_proxy_history_delay(proxies_obj, node_name)
-                            {
-                                if live_delay > 0 {
-                                    return (Some(live_delay), DelayStatus::Ok);
-                                } else {
-                                    return (None, DelayStatus::Timeout);
-                                }
-                            }
-                            cached_delays
-                                .get(node_name)
-                                .cloned()
+                            extract_proxy_history_delay(proxies_obj, node_name)
+                                .map(history_delay_entry)
+                                .or_else(|| cached_delays.get(node_name).cloned())
                                 .unwrap_or((None, DelayStatus::Untested))
                         })
                         .unwrap_or((None, DelayStatus::Untested));
@@ -916,25 +861,6 @@ impl MihomoManager {
         }
     }
 
-    async fn query_single_delay(
-        &self,
-        ctrl_addr: &str,
-        secret: &str,
-        node_name: &str,
-        test_url: &str,
-        timeout_ms: u32,
-    ) -> Result<Option<u32>, String> {
-        Ok(query_delay_raw(
-            &self.http_client,
-            ctrl_addr,
-            secret,
-            node_name,
-            test_url,
-            timeout_ms,
-        )
-        .await)
-    }
-
     /// 轮询等待 mihomo REST API 就绪
     async fn wait_for_api_ready(&self, ctrl_addr: &str, secret: &str) -> Result<String, String> {
         let url = format!("http://{}/version", ctrl_addr);
@@ -1002,24 +928,46 @@ impl MihomoManager {
                     continue;
                 }
                 let level = parse_mihomo_log_level(trimmed, default_level);
-                let entry = LogEntry {
-                    id: log_seq.fetch_add(1, Ordering::Relaxed),
-                    timestamp: Local::now().format("%H:%M:%S").to_string(),
-                    level: level.to_string(),
-                    source: "mihomo".to_string(),
-                    message: trimmed.to_string(),
-                };
-                {
-                    let mut guard = logs.lock().await;
-                    if guard.len() >= MAX_LOG_ENTRIES {
-                        guard.pop_front();
-                    }
-                    guard.push_back(entry.clone());
-                }
-                let _ = app_handle.emit("app-log", &entry);
+                append_log(
+                    &logs,
+                    &log_seq,
+                    &app_handle,
+                    level,
+                    "mihomo",
+                    trimmed.to_string(),
+                )
+                .await;
             }
         });
     }
+}
+
+/// 写入一条日志到内存缓冲（超出上限时丢弃最旧一条）并向前端推送 `app-log` 事件
+async fn append_log(
+    logs: &Mutex<VecDeque<LogEntry>>,
+    log_seq: &AtomicU64,
+    app_handle: &AppHandle,
+    level: &str,
+    source: &str,
+    message: String,
+) {
+    let entry = LogEntry {
+        id: log_seq.fetch_add(1, Ordering::Relaxed),
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+        level: level.to_string(),
+        source: source.to_string(),
+        message,
+    };
+
+    {
+        let mut guard = logs.lock().await;
+        if guard.len() >= MAX_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry.clone());
+    }
+
+    let _ = app_handle.emit("app-log", &entry);
 }
 
 /// 调用 mihomo 单节点测速 REST 接口
@@ -1069,6 +1017,37 @@ fn extract_proxy_history_delay(
     u32::try_from(delay).ok()
 }
 
+/// 把 `/proxies` 测速历史中的延迟值转换为（延迟, 状态），0 表示超时
+fn history_delay_entry(ms: u32) -> (Option<u32>, DelayStatus) {
+    if ms > 0 {
+        (Some(ms), DelayStatus::Ok)
+    } else {
+        (None, DelayStatus::Timeout)
+    }
+}
+
+/// 内核未运行或端口已停用时的端口状态：按配置展示链路节点，不含延迟与速率
+fn idle_port_stats(p: &PortMapping) -> PortRuntimeStats {
+    let hops = p.effective_hops();
+    let active_chain: Vec<String> = hops
+        .iter()
+        .map(|h| h.node_name.clone().unwrap_or_default())
+        .collect();
+    let active_node = hops.last().and_then(|h| h.node_name.clone());
+    PortRuntimeStats {
+        port_id: p.id.clone(),
+        port: p.port,
+        active_node,
+        active_chain,
+        delay_ms: None,
+        delay_status: DelayStatus::Untested,
+        upload_bps: 0,
+        download_bps: 0,
+        total_bps: 0,
+        active_connections: 0,
+    }
+}
+
 /// 识别 mihomo 输出行的日志级别
 fn parse_mihomo_log_level(line: &str, fallback: &'static str) -> &'static str {
     let upper = line.to_ascii_uppercase();
@@ -1083,10 +1062,4 @@ fn parse_mihomo_log_level(line: &str, fallback: &'static str) -> &'static str {
     } else {
         fallback
     }
-}
-
-/// 辅助函数：将路径转换为便于展示的字符串
-#[allow(dead_code)]
-pub fn display_path(path: &Path) -> String {
-    path.display().to_string()
 }

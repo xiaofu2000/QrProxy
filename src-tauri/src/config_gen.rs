@@ -5,7 +5,7 @@ use serde_yaml::{Mapping, Value as YamlValue};
 use crate::models::{AppConfig, ChainHop, PortMapping, PortMode, ProxyNode};
 
 /// 允许的最大链式跳数（前置中转 -> 中转 -> 最终落地）
-pub const MAX_CHAIN_HOPS: usize = 3;
+const MAX_CHAIN_HOPS: usize = 3;
 
 /// 生成指定端口对应的 mihomo listener 名称（也是 `/connections` 中的 `inboundName`）
 pub fn listener_name_for_port(port: u16) -> String {
@@ -23,7 +23,7 @@ pub fn hop1_group_name_for_port(port: u16) -> String {
 }
 
 /// 链式代理第 `hop_index + 1` 跳（`hop_index >= 1`）的派生代理副本名称
-pub fn chain_proxy_name(port: u16, hop_index: usize) -> String {
+fn chain_proxy_name(port: u16, hop_index: usize) -> String {
     format!("__chain-{}-hop{}", port, hop_index + 1)
 }
 
@@ -53,12 +53,8 @@ pub fn validate_chain_hops(hops: &[ChainHop], nodes: &[ProxyNode]) -> Result<(),
         if hop.mode != PortMode::Fixed {
             return Err(format!("第 {} 跳必须为固定节点", idx + 1));
         }
-        let target = hop
-            .node_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("第 {} 跳尚未选择节点", idx + 1))?;
+        let target =
+            fixed_node_name(hop).ok_or_else(|| format!("第 {} 跳尚未选择节点", idx + 1))?;
         if !valid_names.contains(target) {
             return Err(format!("第 {} 跳选中的节点「{}」不存在", idx + 1, target));
         }
@@ -74,18 +70,13 @@ pub fn validate_chain_hops(hops: &[ChainHop], nodes: &[ProxyNode]) -> Result<(),
     let first = &hops[0];
     match first.mode {
         PortMode::Fixed => {
-            let target = first
-                .node_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    if hops.len() > 1 {
-                        "第 1 跳（前置中转）必须选择一个节点".to_string()
-                    } else {
-                        "固定节点模式下必须选择一个出口节点".to_string()
-                    }
-                })?;
+            let target = fixed_node_name(first).ok_or_else(|| {
+                if hops.len() > 1 {
+                    "第 1 跳（前置中转）必须选择一个节点".to_string()
+                } else {
+                    "固定节点模式下必须选择一个出口节点".to_string()
+                }
+            })?;
             if !valid_names.contains(target) {
                 return Err(format!("选中的节点「{}」不存在，请先添加或刷新订阅", target));
             }
@@ -97,20 +88,10 @@ pub fn validate_chain_hops(hops: &[ChainHop], nodes: &[ProxyNode]) -> Result<(),
             }
         }
         PortMode::AutoFastest => {
-            let candidates: Vec<String> =
-                resolve_auto_candidates(nodes, first.region_filter.as_deref())
-                    .into_iter()
-                    .filter(|n| !used_fixed.contains(n))
-                    .collect();
-            if candidates.is_empty() {
-                let region_desc = first
-                    .region_filter
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("全部");
+            if auto_candidates_excluding(nodes, first, &used_fixed).is_empty() {
                 return Err(format!(
                     "地区筛选「{}」下没有匹配到可用的前置节点（已自动排除下游落地节点）",
-                    region_desc
+                    region_label(first)
                 ));
             }
         }
@@ -123,7 +104,7 @@ pub fn validate_chain_hops(hops: &[ChainHop], nodes: &[ProxyNode]) -> Result<(),
 ///
 /// 支持中文常用地区名自动扩展常见英文/国家代码/旗帜匹配，
 /// 也支持用户输入自定义关键词（大小写不敏感）。
-pub fn match_region_filter(node_name: &str, region_filter: Option<&str>) -> bool {
+fn match_region_filter(node_name: &str, region_filter: Option<&str>) -> bool {
     let filter = match region_filter {
         Some(f) if !f.trim().is_empty() && f.trim() != "全部" => f.trim(),
         _ => return true,
@@ -223,12 +204,40 @@ fn contains_ascii_token(upper_name: &str, keyword: &str) -> bool {
 }
 
 /// 筛选出某个“自动选最快”端口可用的候选节点名称列表
-pub fn resolve_auto_candidates(nodes: &[ProxyNode], region_filter: Option<&str>) -> Vec<String> {
+fn resolve_auto_candidates(nodes: &[ProxyNode], region_filter: Option<&str>) -> Vec<String> {
     nodes
         .iter()
         .filter(|n| match_region_filter(&n.name, region_filter))
         .map(|n| n.name.clone())
         .collect()
+}
+
+/// “自动选最快”跳的候选节点名称列表，并排除链路下游已占用的节点（防止循环引用）
+fn auto_candidates_excluding(
+    nodes: &[ProxyNode],
+    hop: &ChainHop,
+    excluded_nodes: &HashSet<String>,
+) -> Vec<String> {
+    resolve_auto_candidates(nodes, hop.region_filter.as_deref())
+        .into_iter()
+        .filter(|n| !excluded_nodes.contains(n))
+        .collect()
+}
+
+/// 固定节点跳选中的节点名称（去除首尾空白，未选择时为 None）
+fn fixed_node_name(hop: &ChainHop) -> Option<&str> {
+    hop.node_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 用于提示文字的地区筛选描述（未填写时为「全部」）
+fn region_label(hop: &ChainHop) -> &str {
+    hop.region_filter
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("全部")
 }
 
 /// 配置生成结果：包含 YAML 字符串和真正生效的监听端口列表
@@ -482,11 +491,7 @@ fn build_hop_group(
 
     match hop.mode {
         PortMode::Fixed => {
-            let target = hop
-                .node_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let target = fixed_node_name(hop)
                 .ok_or_else(|| format!("端口 {} 未指定固定节点，已跳过监听", port))?;
 
             if !valid_node_names.contains(target) {
@@ -509,20 +514,12 @@ fn build_hop_group(
             group.insert(y_str("proxies"), YamlValue::Sequence(proxies));
         }
         PortMode::AutoFastest => {
-            let candidates: Vec<String> =
-                resolve_auto_candidates(nodes, hop.region_filter.as_deref())
-                    .into_iter()
-                    .filter(|n| !excluded_nodes.contains(n))
-                    .collect();
+            let candidates = auto_candidates_excluding(nodes, hop, excluded_nodes);
             if candidates.is_empty() {
-                let region_label = hop
-                    .region_filter
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("全部");
                 return Err(format!(
                     "端口 {}（自动选最快 · {}）未匹配到任何可用节点，已跳过监听",
-                    port, region_label
+                    port,
+                    region_label(hop)
                 ));
             }
 
@@ -592,53 +589,29 @@ mod tests {
     use crate::models::{AppSettings, DelayStatus};
     use serde_json::json;
 
+    fn socks5_node(name: &str, port: u16) -> ProxyNode {
+        ProxyNode {
+            name: name.to_string(),
+            protocol: "socks5".to_string(),
+            server: "127.0.0.1".to_string(),
+            port,
+            subscription_id: "sub-1".to_string(),
+            raw_config: json!({
+                "name": name,
+                "type": "socks5",
+                "server": "127.0.0.1",
+                "port": port
+            }),
+            delay_ms: None,
+            delay_status: DelayStatus::Untested,
+        }
+    }
+
     fn sample_nodes() -> Vec<ProxyNode> {
         vec![
-            ProxyNode {
-                name: "美国 洛杉矶 01".to_string(),
-                protocol: "socks5".to_string(),
-                server: "127.0.0.1".to_string(),
-                port: 10801,
-                subscription_id: "sub-1".to_string(),
-                raw_config: json!({
-                    "name": "美国 洛杉矶 01",
-                    "type": "socks5",
-                    "server": "127.0.0.1",
-                    "port": 10801
-                }),
-                delay_ms: None,
-                delay_status: DelayStatus::Untested,
-            },
-            ProxyNode {
-                name: "日本 东京 03".to_string(),
-                protocol: "socks5".to_string(),
-                server: "127.0.0.1".to_string(),
-                port: 10802,
-                subscription_id: "sub-1".to_string(),
-                raw_config: json!({
-                    "name": "日本 东京 03",
-                    "type": "socks5",
-                    "server": "127.0.0.1",
-                    "port": 10802
-                }),
-                delay_ms: None,
-                delay_status: DelayStatus::Untested,
-            },
-            ProxyNode {
-                name: "US San Jose 02".to_string(),
-                protocol: "socks5".to_string(),
-                server: "127.0.0.1".to_string(),
-                port: 10803,
-                subscription_id: "sub-1".to_string(),
-                raw_config: json!({
-                    "name": "US San Jose 02",
-                    "type": "socks5",
-                    "server": "127.0.0.1",
-                    "port": 10803
-                }),
-                delay_ms: None,
-                delay_status: DelayStatus::Untested,
-            },
+            socks5_node("美国 洛杉矶 01", 10801),
+            socks5_node("日本 东京 03", 10802),
+            socks5_node("US San Jose 02", 10803),
         ]
     }
 

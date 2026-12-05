@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener};
 use crate::models::{NetworkInterfaceInfo, PortCheckResult};
 
 /// 允许用户配置的最小本地端口号（避免需要管理员/root 权限的特权端口）
-pub const MIN_USER_PORT: u16 = 1024;
+const MIN_USER_PORT: u16 = 1024;
 
 /// 检测指定端口是否可绑定监听
 ///

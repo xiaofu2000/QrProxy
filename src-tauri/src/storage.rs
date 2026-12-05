@@ -44,11 +44,6 @@ impl StorageManager {
         &self.mihomo_dir
     }
 
-    /// 返回 mihomo 运行时 YAML 配置路径
-    pub fn runtime_yaml_path(&self) -> &Path {
-        &self.runtime_yaml_path
-    }
-
     /// 读取持久化配置；若配置文件尚不存在则返回默认空配置
     pub fn load_config(&self) -> Result<AppConfig, String> {
         if !self.config_path.exists() {

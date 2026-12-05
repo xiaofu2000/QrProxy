@@ -82,7 +82,6 @@ pub fn run() {
             commands::check_port,
             commands::upsert_port,
             commands::toggle_port,
-            commands::switch_port_node,
             commands::switch_port_hop,
             commands::delete_port,
             commands::add_subscription,

@@ -89,7 +89,7 @@ pub async fn fetch_subscription(
 /// 解析 Subscription-Userinfo 响应头
 ///
 /// 典型格式：`upload=1024; download=2048; total=107374182400; expire=1798761600`
-pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionTraffic> {
+fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionTraffic> {
     let mut upload: u64 = 0;
     let mut download: u64 = 0;
     let mut total: u64 = 0;
@@ -173,33 +173,32 @@ fn parse_content_disposition_name(raw: &str) -> Option<String> {
                 .split("''")
                 .last()
                 .unwrap_or(rest);
-            let decoded = percent_decode_str(clean).decode_utf8_lossy().trim().to_string();
-            let stripped = decoded
-                .trim_end_matches(".yaml")
-                .trim_end_matches(".yml")
-                .trim_end_matches(".txt")
-                .trim()
-                .to_string();
-            if !stripped.is_empty() {
-                return Some(stripped);
+            if let Some(name) = filename_to_name(clean) {
+                return Some(name);
             }
         } else if let Some(rest) = p.strip_prefix("filename=") {
-            let decoded = percent_decode_str(rest.trim_matches('"'))
-                .decode_utf8_lossy()
-                .trim()
-                .to_string();
-            let stripped = decoded
-                .trim_end_matches(".yaml")
-                .trim_end_matches(".yml")
-                .trim_end_matches(".txt")
-                .trim()
-                .to_string();
-            if !stripped.is_empty() {
-                return Some(stripped);
+            if let Some(name) = filename_to_name(rest.trim_matches('"')) {
+                return Some(name);
             }
         }
     }
     None
+}
+
+/// 百分号解码文件名并去掉常见订阅文件扩展名，结果为空时返回 None
+fn filename_to_name(encoded: &str) -> Option<String> {
+    let decoded = percent_decode_str(encoded).decode_utf8_lossy().trim().to_string();
+    let stripped = decoded
+        .trim_end_matches(".yaml")
+        .trim_end_matches(".yml")
+        .trim_end_matches(".txt")
+        .trim()
+        .to_string();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
 }
 
 /// 从订阅文本（支持 Clash/mihomo YAML、Base64 节点列表、纯文本节点链接）解析出节点列表
@@ -382,16 +381,14 @@ fn build_simple_proxy_node(
         cfg.insert("password".into(), json!(p));
     }
 
-    ProxyNode {
+    new_node(
         name,
-        protocol: protocol.to_string(),
+        protocol,
         server,
         port,
-        subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    }
+        subscription_id,
+        JsonValue::Object(cfg),
+    )
 }
 
 fn apply_custom_node_name(node: &mut ProxyNode, custom_name: Option<&str>) {
@@ -482,14 +479,7 @@ fn parse_clash_yaml(content: &str, subscription_id: &str) -> Result<Vec<ProxyNod
             .unwrap_or("")
             .trim()
             .to_string();
-        let port = obj
-            .get("port")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(0);
+        let port = obj.get("port").and_then(json_to_u16).unwrap_or(0);
 
         if protocol.is_empty() || server.is_empty() || port == 0 {
             continue;
@@ -501,16 +491,14 @@ fn parse_clash_yaml(content: &str, subscription_id: &str) -> Result<Vec<ProxyNod
             name
         };
 
-        nodes.push(ProxyNode {
-            name: display_name,
-            protocol,
+        nodes.push(new_node(
+            display_name,
+            &protocol,
             server,
             port,
-            subscription_id: subscription_id.to_string(),
-            raw_config: json_val,
-            delay_ms: None,
-            delay_status: DelayStatus::Untested,
-        });
+            subscription_id,
+            json_val,
+        ));
     }
 
     Ok(nodes)
@@ -539,7 +527,7 @@ fn parse_share_uri_lines(content: &str, subscription_id: &str) -> Vec<ProxyNode>
         } else if line.starts_with("socks5://") || line.starts_with("socks://") {
             parse_basic_proxy_uri(line, "socks5", subscription_id)
         } else if line.starts_with("http://") || line.starts_with("https://") {
-            // 排除普通网页链接，仅解析明确携带 # 备注或 user@host:port 的代理链接
+            // 排除普通网页链接，仅解析明确携带 user@host:port 认证信息的代理链接
             if line.contains('@') {
                 parse_basic_proxy_uri(line, "http", subscription_id)
             } else {
@@ -618,17 +606,11 @@ fn parse_vmess_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     }
 
     if net == "ws" {
-        cfg.insert("network".into(), json!("ws"));
-        let mut ws_opts = JsonMap::new();
-        if let Some(path) = obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            ws_opts.insert("path".into(), json!(path));
-        }
-        if let Some(host) = obj.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            ws_opts.insert("headers".into(), json!({ "Host": host }));
-        }
-        if !ws_opts.is_empty() {
-            cfg.insert("ws-opts".into(), JsonValue::Object(ws_opts));
-        }
+        insert_ws_opts(
+            &mut cfg,
+            obj.get("path").and_then(|v| v.as_str()),
+            obj.get("host").and_then(|v| v.as_str()),
+        );
     } else if net == "grpc" {
         cfg.insert("network".into(), json!("grpc"));
         if let Some(path) = obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
@@ -636,23 +618,21 @@ fn parse_vmess_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
         }
     }
 
-    Some(ProxyNode {
+    Some(new_node(
         name,
-        protocol: "vmess".to_string(),
+        "vmess",
         server,
         port,
-        subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    })
+        subscription_id,
+        JsonValue::Object(cfg),
+    ))
 }
 
 /// 解析 ss:// 分享链接（兼容 SIP002 与传统整体 Base64 格式）
 fn parse_ss_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     let body = uri.strip_prefix("ss://")?.trim();
     let (main_part, fragment) = match body.split_once('#') {
-        Some((l, r)) => (l, Some(percent_decode_str(r).decode_utf8_lossy().to_string())),
+        Some((l, r)) => (l, Some(decode_percent(r))),
         None => (body, None),
     };
     let main_no_query = main_part.split('?').next().unwrap_or(main_part);
@@ -660,7 +640,7 @@ fn parse_ss_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     let (cipher, password, server, port) = if let Some((userinfo, hostport)) = main_no_query.split_once('@') {
         let decoded_user = decode_base64_flex(userinfo)
             .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_else(|| percent_decode_str(userinfo).decode_utf8_lossy().to_string());
+            .unwrap_or_else(|| decode_percent(userinfo));
         let (method, pass) = decoded_user.split_once(':')?;
         let (srv, prt) = split_host_port(hostport)?;
         (method.to_string(), pass.to_string(), srv, prt)
@@ -686,16 +666,7 @@ fn parse_ss_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
         "udp": false
     });
 
-    Some(ProxyNode {
-        name,
-        protocol: "ss".to_string(),
-        server,
-        port,
-        subscription_id: subscription_id.to_string(),
-        raw_config,
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    })
+    Some(new_node(name, "ss", server, port, subscription_id, raw_config))
 }
 
 /// 解析 vless:// 分享链接（支持 TLS / Reality / WS / gRPC）
@@ -703,21 +674,14 @@ fn parse_vless_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     let parsed = Url::parse(uri).ok()?;
     let server = parsed.host_str()?.to_string();
     let port = parsed.port()?;
-    let uuid = percent_decode_str(parsed.username()).decode_utf8_lossy().to_string();
+    let uuid = decode_percent(parsed.username());
     if uuid.is_empty() {
         return None;
     }
 
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let params = query_params(&parsed);
 
-    let name = parsed
-        .fragment()
-        .map(|f| percent_decode_str(f).decode_utf8_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("VLESS {}:{}", server, port));
+    let name = fragment_name(&parsed).unwrap_or_else(|| format!("VLESS {}:{}", server, port));
 
     let mut cfg = JsonMap::new();
     cfg.insert("name".into(), json!(name));
@@ -756,17 +720,11 @@ fn parse_vless_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
 
     let net_type = params.get("type").map(|s| s.as_str()).unwrap_or("tcp");
     if net_type == "ws" {
-        cfg.insert("network".into(), json!("ws"));
-        let mut ws_opts = JsonMap::new();
-        if let Some(path) = params.get("path").filter(|s| !s.is_empty()) {
-            ws_opts.insert("path".into(), json!(path));
-        }
-        if let Some(host) = params.get("host").filter(|s| !s.is_empty()) {
-            ws_opts.insert("headers".into(), json!({ "Host": host }));
-        }
-        if !ws_opts.is_empty() {
-            cfg.insert("ws-opts".into(), JsonValue::Object(ws_opts));
-        }
+        insert_ws_opts(
+            &mut cfg,
+            params.get("path").map(|s| s.as_str()),
+            params.get("host").map(|s| s.as_str()),
+        );
     } else if net_type == "grpc" {
         cfg.insert("network".into(), json!("grpc"));
         if let Some(svc) = params.get("serviceName").filter(|s| !s.is_empty()) {
@@ -774,16 +732,14 @@ fn parse_vless_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
         }
     }
 
-    Some(ProxyNode {
+    Some(new_node(
         name,
-        protocol: "vless".to_string(),
+        "vless",
         server,
         port,
-        subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    })
+        subscription_id,
+        JsonValue::Object(cfg),
+    ))
 }
 
 /// 解析 trojan:// 分享链接
@@ -791,21 +747,14 @@ fn parse_trojan_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     let parsed = Url::parse(uri).ok()?;
     let server = parsed.host_str()?.to_string();
     let port = parsed.port().unwrap_or(443);
-    let password = percent_decode_str(parsed.username()).decode_utf8_lossy().to_string();
+    let password = decode_percent(parsed.username());
     if password.is_empty() {
         return None;
     }
 
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let params = query_params(&parsed);
 
-    let name = parsed
-        .fragment()
-        .map(|f| percent_decode_str(f).decode_utf8_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("Trojan {}:{}", server, port));
+    let name = fragment_name(&parsed).unwrap_or_else(|| format!("Trojan {}:{}", server, port));
 
     let mut cfg = JsonMap::new();
     cfg.insert("name".into(), json!(name));
@@ -818,37 +767,25 @@ fn parse_trojan_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     if let Some(sni) = params.get("sni").or_else(|| params.get("peer")).filter(|s| !s.is_empty()) {
         cfg.insert("sni".into(), json!(sni));
     }
-    if params
-        .get("allowInsecure")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if param_is_true(&params, "allowInsecure") {
         cfg.insert("skip-cert-verify".into(), json!(true));
     }
     if params.get("type").map(|s| s.as_str()) == Some("ws") {
-        cfg.insert("network".into(), json!("ws"));
-        let mut ws_opts = JsonMap::new();
-        if let Some(path) = params.get("path").filter(|s| !s.is_empty()) {
-            ws_opts.insert("path".into(), json!(path));
-        }
-        if let Some(host) = params.get("host").filter(|s| !s.is_empty()) {
-            ws_opts.insert("headers".into(), json!({ "Host": host }));
-        }
-        if !ws_opts.is_empty() {
-            cfg.insert("ws-opts".into(), JsonValue::Object(ws_opts));
-        }
+        insert_ws_opts(
+            &mut cfg,
+            params.get("path").map(|s| s.as_str()),
+            params.get("host").map(|s| s.as_str()),
+        );
     }
 
-    Some(ProxyNode {
+    Some(new_node(
         name,
-        protocol: "trojan".to_string(),
+        "trojan",
         server,
         port,
-        subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    })
+        subscription_id,
+        JsonValue::Object(cfg),
+    ))
 }
 
 /// 解析 hysteria2:// 或 hy2:// 分享链接
@@ -861,21 +798,14 @@ fn parse_hysteria2_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     let parsed = Url::parse(&normalized).ok()?;
     let server = parsed.host_str()?.to_string();
     let port = parsed.port().unwrap_or(443);
-    let password = percent_decode_str(parsed.username()).decode_utf8_lossy().to_string();
+    let password = decode_percent(parsed.username());
     if password.is_empty() {
         return None;
     }
 
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let params = query_params(&parsed);
 
-    let name = parsed
-        .fragment()
-        .map(|f| percent_decode_str(f).decode_utf8_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("Hysteria2 {}:{}", server, port));
+    let name = fragment_name(&parsed).unwrap_or_else(|| format!("Hysteria2 {}:{}", server, port));
 
     let mut cfg = JsonMap::new();
     cfg.insert("name".into(), json!(name));
@@ -887,11 +817,7 @@ fn parse_hysteria2_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     if let Some(sni) = params.get("sni").filter(|s| !s.is_empty()) {
         cfg.insert("sni".into(), json!(sni));
     }
-    if params
-        .get("insecure")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if param_is_true(&params, "insecure") {
         cfg.insert("skip-cert-verify".into(), json!(true));
     }
     if let Some(obfs) = params.get("obfs").filter(|s| !s.is_empty()) {
@@ -901,16 +827,14 @@ fn parse_hysteria2_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
         cfg.insert("obfs-password".into(), json!(obfs_pw));
     }
 
-    Some(ProxyNode {
+    Some(new_node(
         name,
-        protocol: "hysteria2".to_string(),
+        "hysteria2",
         server,
         port,
-        subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    })
+        subscription_id,
+        JsonValue::Object(cfg),
+    ))
 }
 
 /// 解析 tuic:// 分享链接
@@ -918,25 +842,15 @@ fn parse_tuic_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
     let parsed = Url::parse(uri).ok()?;
     let server = parsed.host_str()?.to_string();
     let port = parsed.port().unwrap_or(443);
-    let uuid = percent_decode_str(parsed.username()).decode_utf8_lossy().to_string();
-    let password = parsed
-        .password()
-        .map(|p| percent_decode_str(p).decode_utf8_lossy().to_string())
-        .unwrap_or_default();
+    let uuid = decode_percent(parsed.username());
+    let password = parsed.password().map(decode_percent).unwrap_or_default();
     if uuid.is_empty() {
         return None;
     }
 
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let params = query_params(&parsed);
 
-    let name = parsed
-        .fragment()
-        .map(|f| percent_decode_str(f).decode_utf8_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("TUIC {}:{}", server, port));
+    let name = fragment_name(&parsed).unwrap_or_else(|| format!("TUIC {}:{}", server, port));
 
     let mut cfg = JsonMap::new();
     cfg.insert("name".into(), json!(name));
@@ -953,16 +867,14 @@ fn parse_tuic_uri(uri: &str, subscription_id: &str) -> Option<ProxyNode> {
         cfg.insert("congestion-controller".into(), json!(cc));
     }
 
-    Some(ProxyNode {
+    Some(new_node(
         name,
-        protocol: "tuic".to_string(),
+        "tuic",
         server,
         port,
-        subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
-        delay_ms: None,
-        delay_status: DelayStatus::Untested,
-    })
+        subscription_id,
+        JsonValue::Object(cfg),
+    ))
 }
 
 /// 解析 socks5:// 或 http:// 基础代理链接
@@ -970,10 +882,7 @@ fn parse_basic_proxy_uri(uri: &str, protocol: &str, subscription_id: &str) -> Op
     let parsed = Url::parse(uri).ok()?;
     let server = parsed.host_str()?.to_string();
     let port = parsed.port()?;
-    let name = parsed
-        .fragment()
-        .map(|f| percent_decode_str(f).decode_utf8_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
+    let name = fragment_name(&parsed)
         .unwrap_or_else(|| format!("{} {}:{}", protocol.to_uppercase(), server, port));
 
     let mut cfg = JsonMap::new();
@@ -982,27 +891,85 @@ fn parse_basic_proxy_uri(uri: &str, protocol: &str, subscription_id: &str) -> Op
     cfg.insert("server".into(), json!(server));
     cfg.insert("port".into(), json!(port));
 
-    let username = percent_decode_str(parsed.username()).decode_utf8_lossy().to_string();
+    let username = decode_percent(parsed.username());
     if !username.is_empty() {
         cfg.insert("username".into(), json!(username));
     }
     if let Some(password) = parsed.password() {
-        cfg.insert(
-            "password".into(),
-            json!(percent_decode_str(password).decode_utf8_lossy().to_string()),
-        );
+        cfg.insert("password".into(), json!(decode_percent(password)));
     }
 
-    Some(ProxyNode {
+    Some(new_node(
+        name,
+        protocol,
+        server,
+        port,
+        subscription_id,
+        JsonValue::Object(cfg),
+    ))
+}
+
+/// 组装解析出的代理节点（新导入节点均为未测速状态）
+fn new_node(
+    name: String,
+    protocol: &str,
+    server: String,
+    port: u16,
+    subscription_id: &str,
+    raw_config: JsonValue,
+) -> ProxyNode {
+    ProxyNode {
         name,
         protocol: protocol.to_string(),
         server,
         port,
         subscription_id: subscription_id.to_string(),
-        raw_config: JsonValue::Object(cfg),
+        raw_config,
         delay_ms: None,
         delay_status: DelayStatus::Untested,
-    })
+    }
+}
+
+/// 写入 WebSocket 传输配置（`network: ws`，以及非空时的 ws-opts path / Host 头）
+fn insert_ws_opts(cfg: &mut JsonMap<String, JsonValue>, path: Option<&str>, host: Option<&str>) {
+    cfg.insert("network".into(), json!("ws"));
+    let mut ws_opts = JsonMap::new();
+    if let Some(path) = path.filter(|s| !s.is_empty()) {
+        ws_opts.insert("path".into(), json!(path));
+    }
+    if let Some(host) = host.filter(|s| !s.is_empty()) {
+        ws_opts.insert("headers".into(), json!({ "Host": host }));
+    }
+    if !ws_opts.is_empty() {
+        cfg.insert("ws-opts".into(), JsonValue::Object(ws_opts));
+    }
+}
+
+/// 读取分享链接的查询参数
+fn query_params(url: &Url) -> HashMap<String, String> {
+    url.query_pairs()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// 分享链接 `#` 后的备注名（百分号解码并去除首尾空白，为空时返回 None）
+fn fragment_name(url: &Url) -> Option<String> {
+    url.fragment()
+        .map(|f| decode_percent(f).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 查询参数是否为真（"1" 或不区分大小写的 "true"）
+fn param_is_true(params: &HashMap<String, String>, key: &str) -> bool {
+    params
+        .get(key)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// 百分号解码（非法 UTF-8 字节按替换字符处理）
+fn decode_percent(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().to_string()
 }
 
 /// 兼容标准 / URL-safe / 无填充的 Base64 解码

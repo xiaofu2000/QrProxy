@@ -34,13 +34,7 @@ pub async fn check_port(
     ignore_port_id: Option<String>,
 ) -> Result<PortCheckResult, String> {
     let config = state.config.lock().await.clone();
-    if let Some(existing) = config.ports.iter().find(|p| {
-        p.port == port
-            && ignore_port_id
-                .as_deref()
-                .map(|id| id != p.id)
-                .unwrap_or(true)
-    }) {
+    if let Some(existing) = find_port_conflict(&config.ports, port, ignore_port_id.as_deref()) {
         return Ok(PortCheckResult {
             port,
             available: false,
@@ -74,14 +68,7 @@ pub async fn upsert_port(
     if input.port < 1024 {
         return Err("端口号必须在 1024 - 65535 之间（无需管理员权限）".to_string());
     }
-    if config.ports.iter().any(|p| {
-        p.port == input.port
-            && input
-                .id
-                .as_deref()
-                .map(|id| id != p.id)
-                .unwrap_or(true)
-    }) {
+    if find_port_conflict(&config.ports, input.port, input.id.as_deref()).is_some() {
         return Err(format!("端口 {} 已存在，请更换其他端口号", input.port));
     }
 
@@ -92,26 +79,15 @@ pub async fn upsert_port(
             .into_iter()
             .map(|h| ChainHop {
                 mode: h.mode,
-                node_name: h.node_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                region_filter: h
-                    .region_filter
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                node_name: trim_to_option(h.node_name),
+                region_filter: trim_to_option(h.region_filter),
             })
             .collect()
     } else {
         vec![ChainHop {
             mode: input.mode.clone(),
-            node_name: input
-                .node_name
-                .clone()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            region_filter: input
-                .region_filter
-                .clone()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            node_name: trim_to_option(input.node_name.clone()),
+            region_filter: trim_to_option(input.region_filter.clone()),
         }]
     };
 
@@ -137,29 +113,23 @@ pub async fn upsert_port(
     }
 
     let is_edit = input.id.is_some();
-    let exit_hop = normalized_hops.last().cloned().unwrap_or(ChainHop {
-        mode: PortMode::Fixed,
-        node_name: None,
-        region_filter: None,
-    });
     let hop_count = normalized_hops.len();
-    let mapping = PortMapping {
+    let mut mapping = PortMapping {
         id: input.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         port: input.port,
         name: input.name.trim().to_string(),
         enabled: input.enabled,
-        mode: exit_hop.mode,
-        node_name: exit_hop.node_name,
-        region_filter: exit_hop.region_filter,
-        chain_hops: normalized_hops,
+        // 链路与兼容单跳旧配置的字段由下方 set_chain_hops 统一写入
+        mode: PortMode::Fixed,
+        node_name: None,
+        region_filter: None,
+        chain_hops: Vec::new(),
         allow_lan: input.allow_lan,
         auth_enabled: input.auth_enabled,
-        username: input
-            .username
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        username: trim_to_option(input.username),
         password: input.password.filter(|s| !s.is_empty()),
     };
+    set_chain_hops(&mut mapping, normalized_hops);
 
     if is_edit {
         if let Some(slot) = config.ports.iter_mut().find(|p| p.id == mapping.id) {
@@ -293,11 +263,7 @@ pub async fn switch_port_hop(
     // 校验整条链路不出现同节点回环
     validate_chain_hops(&hops, &config.nodes)?;
 
-    let exit_hop = hops.last().cloned().unwrap();
-    config.ports[idx].chain_hops = hops;
-    config.ports[idx].mode = exit_hop.mode;
-    config.ports[idx].node_name = exit_hop.node_name;
-    config.ports[idx].region_filter = exit_hop.region_filter;
+    set_chain_hops(&mut config.ports[idx], hops);
 
     state.storage.save_config(&config)?;
     let snapshot_cfg = config.clone();
@@ -321,16 +287,6 @@ pub async fn switch_port_hop(
     }
 
     build_snapshot(&state).await
-}
-
-/// 兼容旧版前端调用：快捷切换单跳端口节点
-#[tauri::command]
-pub async fn switch_port_node(
-    state: State<'_, AppState>,
-    port_id: String,
-    node_name: String,
-) -> Result<AppSnapshot, String> {
-    switch_port_hop(state, port_id, 0, node_name).await
 }
 
 /// 落地卡片快捷粘贴住宅 IP / 节点链接并导入节点池
@@ -399,10 +355,7 @@ pub async fn quick_import_landing_node(
         )
         .await;
 
-    let status = state.mihomo.get_status().await;
-    if status.state == KernelState::Running {
-        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
-    }
+    let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
 
     let snapshot = build_snapshot(&state).await?;
     Ok(QuickImportResult {
@@ -461,16 +414,7 @@ pub async fn test_port_delay(
             .await?;
         let mut config = state.config.lock().await;
         if let Some(node) = config.nodes.iter_mut().find(|n| n.name == target_node) {
-            match delay {
-                Some(ms) => {
-                    node.delay_ms = Some(ms);
-                    node.delay_status = DelayStatus::Ok;
-                }
-                None => {
-                    node.delay_ms = None;
-                    node.delay_status = DelayStatus::Timeout;
-                }
-            }
+            apply_node_delay(node, delay);
             let _ = state.storage.save_config(&config);
         }
     }
@@ -501,10 +445,7 @@ pub async fn delete_port(
         .push_log("info", "app", format!("已删除端口映射 {}", removed.port))
         .await;
 
-    let status = state.mihomo.get_status().await;
-    if status.state == KernelState::Running {
-        let _ = state.mihomo.reload_config(&snapshot_cfg).await?;
-    }
+    sync_kernel_after_config_change(&state, &snapshot_cfg, false).await?;
 
     build_snapshot(&state).await
 }
@@ -525,9 +466,7 @@ pub async fn add_subscription(
         .await;
 
     let fetched = fetch_subscription(&trimmed_url, &sub_id).await?;
-    let display_name = name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let display_name = trim_to_option(name)
         .or(fetched.suggested_name)
         .unwrap_or_else(|| derive_name_from_url(&trimmed_url));
 
@@ -560,12 +499,8 @@ pub async fn add_subscription(
         )
         .await;
 
-    let status = state.mihomo.get_status().await;
-    if status.state == KernelState::Running {
-        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
-    } else if snapshot_cfg.settings.auto_start_kernel {
-        let _ = state.mihomo.start(&snapshot_cfg).await;
-    }
+    let auto_start = snapshot_cfg.settings.auto_start_kernel;
+    let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, auto_start).await;
 
     build_snapshot(&state).await
 }
@@ -646,10 +581,7 @@ pub async fn refresh_subscription(
                 )
                 .await;
 
-            let status = state.mihomo.get_status().await;
-            if status.state == KernelState::Running {
-                let _ = state.mihomo.reload_config(&snapshot_cfg).await;
-            }
+            let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
 
             build_snapshot(&state).await
         }
@@ -691,10 +623,7 @@ pub async fn import_manual_nodes(
         return Err("未能从粘贴内容中识别出有效代理节点".to_string());
     }
 
-    let display_name = name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "手动导入节点".to_string());
+    let display_name = trim_to_option(name).unwrap_or_else(|| "手动导入节点".to_string());
     let count = parsed.len();
 
     let snapshot_cfg = {
@@ -723,12 +652,8 @@ pub async fn import_manual_nodes(
         )
         .await;
 
-    let status = state.mihomo.get_status().await;
-    if status.state == KernelState::Running {
-        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
-    } else if snapshot_cfg.settings.auto_start_kernel {
-        let _ = state.mihomo.start(&snapshot_cfg).await;
-    }
+    let auto_start = snapshot_cfg.settings.auto_start_kernel;
+    let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, auto_start).await;
 
     build_snapshot(&state).await
 }
@@ -762,10 +687,7 @@ pub async fn delete_subscription(
         .push_log("info", "app", format!("已删除订阅「{}」", removed_name))
         .await;
 
-    let status = state.mihomo.get_status().await;
-    if status.state == KernelState::Running {
-        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
-    }
+    let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
 
     build_snapshot(&state).await
 }
@@ -793,10 +715,7 @@ pub async fn delete_node(
     };
     state.mihomo.push_log("info", "app", message).await;
 
-    let status = state.mihomo.get_status().await;
-    if status.state == KernelState::Running {
-        let _ = state.mihomo.reload_config(&snapshot_cfg).await;
-    }
+    let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
 
     build_snapshot(&state).await
 }
@@ -827,16 +746,7 @@ pub async fn test_node_delay(
         .find(|n| n.name == node_name)
         .ok_or_else(|| format!("节点「{}」不存在", node_name))?;
 
-    match delay {
-        Some(ms) => {
-            node.delay_ms = Some(ms);
-            node.delay_status = DelayStatus::Ok;
-        }
-        None => {
-            node.delay_ms = None;
-            node.delay_status = DelayStatus::Timeout;
-        }
-    }
+    apply_node_delay(node, delay);
     let updated = node.clone();
     state.storage.save_config(&config)?;
     Ok(updated)
@@ -877,17 +787,10 @@ pub async fn test_all_nodes_delay(state: State<'_, AppState>) -> Result<Vec<Prox
         let mut config = state.config.lock().await;
         for node in &mut config.nodes {
             if let Some(delay_opt) = results.get(&node.name) {
-                match delay_opt {
-                    Some(ms) => {
-                        node.delay_ms = Some(*ms);
-                        node.delay_status = DelayStatus::Ok;
-                        ok_count += 1;
-                    }
-                    None => {
-                        node.delay_ms = None;
-                        node.delay_status = DelayStatus::Timeout;
-                    }
+                if delay_opt.is_some() {
+                    ok_count += 1;
                 }
+                apply_node_delay(node, *delay_opt);
             }
         }
         state.storage.save_config(&config)?;
@@ -1017,19 +920,64 @@ async fn build_snapshot(state: &AppState) -> Result<AppSnapshot, String> {
     })
 }
 
-/// 辅助：在端口配置变化后同步 mihomo 内核（运行中则热重载，未运行且启用端口时尝试自动拉起）
+/// 辅助：在配置变化后同步 mihomo 内核（运行中则热重载，未运行且 `start_if_stopped` 为真时尝试自动拉起）
 async fn sync_kernel_after_config_change(
     state: &AppState,
     config: &AppConfig,
-    port_enabled: bool,
+    start_if_stopped: bool,
 ) -> Result<(), String> {
     let status = state.mihomo.get_status().await;
     if status.state == KernelState::Running {
         let _ = state.mihomo.reload_config(config).await?;
-    } else if port_enabled {
+    } else if start_if_stopped {
         let _ = state.mihomo.start(config).await?;
     }
     Ok(())
+}
+
+/// 辅助：查找配置中与指定端口号冲突的其他端口映射（`ignore_port_id` 为正在编辑的端口自身）
+fn find_port_conflict<'a>(
+    ports: &'a [PortMapping],
+    port: u16,
+    ignore_port_id: Option<&str>,
+) -> Option<&'a PortMapping> {
+    ports
+        .iter()
+        .find(|p| p.port == port && ignore_port_id.map(|id| id != p.id).unwrap_or(true))
+}
+
+/// 辅助：写入端口链路，并把最后一跳同步到兼容单跳旧配置的 mode / node_name / region_filter 字段
+fn set_chain_hops(mapping: &mut PortMapping, hops: Vec<ChainHop>) {
+    let exit_hop = hops.last().cloned().unwrap_or(ChainHop {
+        mode: PortMode::Fixed,
+        node_name: None,
+        region_filter: None,
+    });
+    mapping.mode = exit_hop.mode;
+    mapping.node_name = exit_hop.node_name;
+    mapping.region_filter = exit_hop.region_filter;
+    mapping.chain_hops = hops;
+}
+
+/// 辅助：把测速结果写入节点延迟缓存（None 表示超时或不可达）
+fn apply_node_delay(node: &mut ProxyNode, delay: Option<u32>) {
+    match delay {
+        Some(ms) => {
+            node.delay_ms = Some(ms);
+            node.delay_status = DelayStatus::Ok;
+        }
+        None => {
+            node.delay_ms = None;
+            node.delay_status = DelayStatus::Timeout;
+        }
+    }
+}
+
+/// 辅助：去除首尾空白，结果为空时视为未填写
+fn trim_to_option(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// 辅助：从配置中移除单个节点，同步所属来源的节点数并停用依赖该节点的端口

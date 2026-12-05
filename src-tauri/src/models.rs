@@ -75,11 +75,6 @@ impl PortMapping {
             region_filter: self.region_filter.clone(),
         }]
     }
-
-    /// 判断当前端口是否处于多跳链式代理模式
-    pub fn is_chain(&self) -> bool {
-        self.effective_hops().len() > 1
-    }
 }
 
 /// 延迟检测状态
@@ -107,7 +102,7 @@ pub struct ProxyNode {
     pub server: String,
     /// 服务器端口
     pub port: u16,
-    /// 所属订阅 ID（手动导入节点为 "manual"）
+    /// 所属订阅 / 导入来源 ID（手动导入组为随机 UUID，快捷导入落地为 "quick-landing"）
     pub subscription_id: String,
     /// 原始 mihomo 代理配置 JSON 对象，用于原样还原为 YAML
     pub raw_config: JsonValue,

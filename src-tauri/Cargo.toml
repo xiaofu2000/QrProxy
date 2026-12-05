@@ -1,6 +1,6 @@
 [package]
 name = "qrproxy"
-version = "0.1.0"
+version = "0.1.1"
 description = "基于 mihomo 内核的跨平台按端口分流代理管理工具"
 authors = ["QrProxy"]
 license = "MIT"

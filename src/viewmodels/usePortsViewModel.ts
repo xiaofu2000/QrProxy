@@ -1,19 +1,39 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { getEffectiveHops, suggestNextPort } from '../models/formatters';
 import {
-  buildProxyAddress,
-  formatSpeed,
-  getEffectiveHops,
-  suggestNextPort,
-} from '../models/formatters';
+  buildPickerMeta,
+  describeHopChoice,
+  getHopRole,
+  insertEditorHop,
+  removeEditorHop,
+  replaceEditorHop,
+  type PickerMeta,
+} from '../models/portChain';
+import {
+  buildUpsertInput,
+  createDraftFromMapping,
+  createNewDraft,
+  getDraftProblems,
+  mappingToUpsertInput,
+  parsePortText,
+  type PortEditorDraft,
+} from '../models/portForm';
+import {
+  buildCopyFormats,
+  buildPortRows,
+  getDefaultCopyText,
+  summarizePorts,
+  type CopyFormatOption,
+  type PortRowModel,
+} from '../models/portRows';
 import type {
   AppConfig,
   AppSnapshot,
-  DelayStatus,
+  ChainHop,
   KernelStatus,
   PortCheckResult,
   PortMapping,
   PortRuntimeStats,
-  PortUpsertInput,
   ProxyNode,
   PushToast,
 } from '../models/types';
@@ -23,41 +43,26 @@ import {
   tauriBridge,
 } from '../services/tauriBridge';
 
-/** 主界面端口行中单跳胶囊的展示模型 */
-export interface PortRowHopChip {
-  hopIndex: number;
-  roleLabel: '前置' | '中转' | '落地' | null;
-  isExit: boolean;
-  isAuto: boolean;
-  /** 胶囊内展示的节点名或地区标签 */
-  displayLabel: string;
-  /** 该跳当前实际对应的节点名（用于打开选择器高亮当前项） */
-  currentNodeName: string | null;
-}
-
-/** 单行端口映射的视图展示模型 */
-export interface PortRowViewModel {
-  mapping: PortMapping;
-  isChain: boolean;
-  hops: PortRowHopChip[];
-  displayNodeName: string;
-  subtitle: string;
-  delayMs: number | null;
-  delayStatus: DelayStatus;
-  speedText: string;
-  isIdle: boolean;
-  uploadBps: number;
-  downloadBps: number;
-  activeConnections: number;
-  isToggling: boolean;
+/** 端口行视图模型：静态展示信息 + 切换中、测速中、已复制等瞬时状态 */
+export interface PortRowViewModel extends PortRowModel {
+  isBusy: boolean;
   isTestingDelay: boolean;
   isCopied: boolean;
+  isDeleting: boolean;
+  /** 主复制按钮复制的默认地址 */
+  defaultCopyText: string;
+  /** 复制格式菜单 */
+  copyFormats: CopyFormatOption[];
 }
 
-/** 原地换节点弹窗的定位目标 */
-export interface HopPickerTarget {
-  portId: string;
-  hopIndex: number;
+/** 统一节点选择器的打开目标 */
+export type PickerTarget =
+  | { source: 'row'; portId: string; hopIndex: number }
+  | { source: 'editor'; action: 'replace' | 'insert'; index: number };
+
+/** 正在打开的节点选择器：目标 + 标题、限制等上下文 */
+export interface PickerState extends PickerMeta {
+  target: PickerTarget;
 }
 
 interface UsePortsViewModelParams {
@@ -79,7 +84,8 @@ interface UsePortsViewModelParams {
 }
 
 /**
- * 端口映射主视图 ViewModel：负责单跳与多跳链式端口的 CRUD、端口占用预检、启停、原地热切与快捷导入落地
+ * 端口页 ViewModel：端口列表与启停、行内热切（统一节点选择器）、编辑抽屉草稿与校验、
+ * 复制地址、删除与撤销
  */
 export function usePortsViewModel({
   config,
@@ -93,186 +99,120 @@ export function usePortsViewModel({
   applySnapshot,
   pushToast,
 }: UsePortsViewModelParams) {
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editingPort, setEditingPort] = useState<PortMapping | null>(null);
-  const [preselectedNode, setPreselectedNode] = useState<string | null>(null);
+  const kernelRunning = kernel.state === 'running';
+
+  // 编辑抽屉：draft 为 null 表示关闭；editorSession 每次打开自增，用于重置抽屉内的界面状态
+  const [draft, setDraft] = useState<PortEditorDraft | null>(null);
+  const [editorSession, setEditorSession] = useState(0);
   const [savingPort, setSavingPort] = useState(false);
-  const [quickImporting, setQuickImporting] = useState(false);
-
-  const [togglingIds, setTogglingIds] = useState<Record<string, boolean>>({});
-  const [testingPortIds, setTestingPortIds] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [pickerTarget, setPickerTarget] = useState<HopPickerTarget | null>(null);
-  const [deletingPortId, setDeletingPortId] = useState<string | null>(null);
-
   const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
   const [checkingPort, setCheckingPort] = useState(false);
 
-  // 响应从“节点”页发起的快捷绑定请求
-  useEffect(() => {
-    if (pendingBindNode) {
-      setEditingPort(null);
-      setPreselectedNode(pendingBindNode);
-      setPortCheck(null);
-      setModalOpen(true);
-      clearPendingBindNode();
-    }
-  }, [pendingBindNode, clearPendingBindNode]);
+  const [pickerTarget, setPickerTarget] = useState<PickerTarget | null>(null);
 
-  // 合并静态配置与实时运行态为视图行模型
-  const rows: PortRowViewModel[] = useMemo(() => {
-    const statsMap = new Map(portStats.map((s) => [s.portId, s]));
-    const nodeMap = new Map(config.nodes.map((n) => [n.name, n]));
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-    return config.ports.map((mapping) => {
-      const stats = statsMap.get(mapping.id);
-      const effectiveHops = getEffectiveHops(mapping);
-      const isChain = effectiveHops.length > 1;
-      const liveChain = stats?.activeChain ?? [];
-
-      const hops: PortRowHopChip[] = effectiveHops.map((hop, idx) => {
-        const isExit = idx === effectiveHops.length - 1;
-        const roleLabel: PortRowHopChip['roleLabel'] = !isChain
-          ? null
-          : isExit
-            ? '落地'
-            : idx === 0
-              ? '前置'
-              : '中转';
-        const isAuto = hop.mode === 'autoFastest';
-        const liveName = liveChain[idx] || null;
-        const currentNodeName = isAuto
-          ? liveName
-          : (liveName || hop.nodeName || null);
-
-        let displayLabel: string;
-        if (isAuto) {
-          const region = hop.regionFilter?.trim() || '全部';
-          displayLabel =
-            mapping.enabled && liveName
-              ? liveName
-              : `自动选最快 · ${region}`;
-        } else {
-          displayLabel = currentNodeName ?? '未选择节点';
-        }
-
-        return {
-          hopIndex: idx,
-          roleLabel,
-          isExit,
-          isAuto,
-          displayLabel,
-          currentNodeName,
-        };
-      });
-
-      const exitChip = hops[hops.length - 1];
-      const displayNodeName = exitChip?.displayLabel ?? '未绑定节点';
-
-      let subtitle: string;
-      if (!mapping.enabled) {
-        subtitle = isChain ? `已停用 · ${effectiveHops.length} 跳链式` : '已停用';
-      } else if (isChain) {
-        const preHint =
-          effectiveHops[0].mode === 'autoFastest'
-            ? `前置自动(${effectiveHops[0].regionFilter?.trim() || '全部'})`
-            : `${effectiveHops.length} 跳链式`;
-        subtitle = mapping.name
-          ? `${preHint} · 最终出口 ${displayNodeName} · ${mapping.name}`
-          : `${preHint} · 最终出口 ${displayNodeName}`;
-      } else if (effectiveHops[0].mode === 'fixed') {
-        subtitle = mapping.name ? `固定节点 · ${mapping.name}` : '固定节点';
-      } else {
-        const region = effectiveHops[0].regionFilter?.trim() || '全部';
-        subtitle = mapping.name
-          ? `自动选最快 · ${region} · ${mapping.name}`
-          : `自动选最快 · ${region}`;
-      }
-
-      const cachedSingleNode =
-        !isChain && exitChip?.currentNodeName
-          ? nodeMap.get(exitChip.currentNodeName)
-          : undefined;
-
-      const delayMs = mapping.enabled
-        ? (stats?.delayMs ?? cachedSingleNode?.delayMs ?? null)
-        : null;
-      const delayStatus: DelayStatus = mapping.enabled
-        ? stats?.delayStatus && stats.delayStatus !== 'untested'
-          ? stats.delayStatus
-          : (cachedSingleNode?.delayStatus ?? 'untested')
-        : 'untested';
-
-      const totalBps = mapping.enabled ? (stats?.totalBps ?? 0) : 0;
-      const speedText = mapping.enabled ? formatSpeed(totalBps) : '—';
-
-      return {
-        mapping,
-        isChain,
-        hops,
-        displayNodeName,
-        subtitle,
-        delayMs,
-        delayStatus,
-        speedText,
-        isIdle: mapping.enabled && totalBps <= 0,
-        uploadBps: mapping.enabled ? (stats?.uploadBps ?? 0) : 0,
-        downloadBps: mapping.enabled ? (stats?.downloadBps ?? 0) : 0,
-        activeConnections: mapping.enabled ? (stats?.activeConnections ?? 0) : 0,
-        isToggling: Boolean(togglingIds[mapping.id]),
-        isTestingDelay: Boolean(testingPortIds[mapping.id]),
-        isCopied: copiedId === mapping.id,
-      };
-    });
-  }, [config.ports, config.nodes, portStats, togglingIds, testingPortIds, copiedId]);
-
-  const suggestedPort = useMemo(
-    () => suggestNextPort(config.ports),
-    [config.ports],
-  );
-
-  const openCreateModal = useCallback(() => {
-    setEditingPort(null);
-    setPreselectedNode(config.nodes[0]?.name ?? null);
-    setPortCheck(null);
-    setModalOpen(true);
-  }, [config.nodes]);
-
-  const openEditModal = useCallback((mapping: PortMapping) => {
-    setEditingPort(mapping);
-    setPreselectedNode(null);
-    setPortCheck(null);
-    setModalOpen(true);
+  const setBusy = useCallback((portId: string, busy: boolean) => {
+    setBusyIds((prev) => ({ ...prev, [portId]: busy }));
   }, []);
 
-  const closeModal = useCallback(() => {
-    if (savingPort || quickImporting) return;
-    setModalOpen(false);
-    setEditingPort(null);
-    setPreselectedNode(null);
-    setPortCheck(null);
-  }, [savingPort, quickImporting]);
+  const suggestedPort = useMemo(() => suggestNextPort(config.ports), [config.ports]);
 
+  /** 打开编辑抽屉并重置端口检测结果 */
+  const openDraft = useCallback((next: PortEditorDraft) => {
+    setDraft(next);
+    setPortCheck(null);
+    setPickerTarget(null);
+    setEditorSession((n) => n + 1);
+  }, []);
+
+  // 响应从「节点」页发起的「用它建端口」：预填该节点
+  useEffect(() => {
+    if (!pendingBindNode) return;
+    openDraft(createNewDraft(suggestNextPort(config.ports), pendingBindNode));
+    clearPendingBindNode();
+  }, [pendingBindNode, clearPendingBindNode, config.ports, openDraft]);
+
+  const rows: PortRowViewModel[] = useMemo(() => {
+    const base = buildPortRows(config.ports, config.nodes, portStats, kernelRunning);
+    return base.map((row) => ({
+      ...row,
+      isBusy: Boolean(busyIds[row.mapping.id]),
+      isTestingDelay: Boolean(testingIds[row.mapping.id]),
+      isCopied: copiedId === row.mapping.id,
+      isDeleting: deletingId === row.mapping.id,
+      defaultCopyText: getDefaultCopyText(row.mapping),
+      copyFormats: buildCopyFormats(row.mapping, kernel.lanIp),
+    }));
+  }, [
+    config.ports,
+    config.nodes,
+    portStats,
+    kernelRunning,
+    kernel.lanIp,
+    busyIds,
+    testingIds,
+    copiedId,
+    deletingId,
+  ]);
+
+  const summary = useMemo(
+    () => summarizePorts(config.ports, kernelRunning),
+    [config.ports, kernelRunning],
+  );
+
+  // ───────────── 编辑抽屉 ─────────────
+
+  const openCreateEditor = useCallback(() => {
+    openDraft(createNewDraft(suggestedPort, null));
+  }, [openDraft, suggestedPort]);
+
+  const openEditEditor = useCallback(
+    (mapping: PortMapping) => {
+      openDraft(createDraftFromMapping(mapping));
+    },
+    [openDraft],
+  );
+
+  const closeEditor = useCallback(() => {
+    if (savingPort) return;
+    setDraft(null);
+    setPortCheck(null);
+    setPickerTarget((cur) => (cur?.source === 'editor' ? null : cur));
+  }, [savingPort]);
+
+  /** 修改草稿中的普通字段（端口、备注、访问控制） */
+  const updateDraft = useCallback(
+    (
+      patch: Partial<
+        Pick<
+          PortEditorDraft,
+          'portText' | 'name' | 'allowLan' | 'authEnabled' | 'username' | 'password'
+        >
+      >,
+    ) => {
+      setDraft((cur) => (cur ? { ...cur, ...patch } : cur));
+    },
+    [],
+  );
+
+  /** 移除草稿中的某一跳（只剩一跳时无效） */
+  const removeDraftHop = useCallback((index: number) => {
+    setDraft((cur) => (cur ? { ...cur, hops: removeEditorHop(cur.hops, index) } : cur));
+  }, []);
+
+  /** 检测本机端口占用（ignorePortId 为编辑中的端口自身） */
   const checkPortAvailability = useCallback(
     async (port: number, allowLan: boolean, ignorePortId?: string) => {
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        setPortCheck({
-          port,
-          available: false,
-          reason: '请输入有效的端口号（1024 - 65535）',
-        });
-        return;
-      }
       setCheckingPort(true);
       try {
         const res = await tauriBridge.checkPort(port, allowLan, ignorePortId);
         setPortCheck(res);
       } catch (err) {
-        setPortCheck({
-          port,
-          available: false,
-          reason: extractErrorMessage(err),
-        });
+        setPortCheck({ port, available: false, reason: extractErrorMessage(err) });
       } finally {
         setCheckingPort(false);
       }
@@ -280,121 +220,210 @@ export function usePortsViewModel({
     [],
   );
 
-  const savePort = useCallback(
-    async (input: PortUpsertInput) => {
-      setSavingPort(true);
-      try {
-        const snapshot = await tauriBridge.upsertPort(input);
-        applySnapshot(snapshot);
-        setModalOpen(false);
-        setEditingPort(null);
-        setPreselectedNode(null);
-        const hopDesc =
-          input.chainHops.length > 1 ? `（${input.chainHops.length} 跳链式）` : '';
+  // 端口号或局域网开关变化时防抖检测端口占用
+  const draftOpen = draft !== null;
+  const draftPortText = draft?.portText ?? '';
+  const draftAllowLan = draft?.allowLan ?? false;
+  const draftId = draft?.id ?? undefined;
+  useEffect(() => {
+    if (!draftOpen) return;
+    const port = parsePortText(draftPortText);
+    if (port === null) return;
+    const timer = window.setTimeout(() => {
+      void checkPortAvailability(port, draftAllowLan, draftId);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [draftOpen, draftPortText, draftAllowLan, draftId, checkPortAvailability]);
+
+  const draftProblems = useMemo(
+    () => (draft ? getDraftProblems(draft, config.nodes, portCheck) : []),
+    [draft, config.nodes, portCheck],
+  );
+
+  const saveDraft = useCallback(async () => {
+    if (!draft || savingPort) return;
+    if (getDraftProblems(draft, config.nodes, portCheck).length > 0) return;
+    const input = buildUpsertInput(draft);
+    setSavingPort(true);
+    try {
+      const snapshot = await tauriBridge.upsertPort(input);
+      applySnapshot(snapshot);
+      setDraft(null);
+      setPortCheck(null);
+      const running = snapshot.kernel.state === 'running';
+      if (input.id) {
         pushToast(
           'success',
-          input.id
-            ? `端口 ${input.port}${hopDesc} 配置已更新并生效`
-            : `端口 ${input.port}${hopDesc} 已创建并生效`,
+          `端口 ${input.port} 已更新${running && input.enabled ? '并生效' : ''}`,
         );
-      } catch (err) {
-        pushToast('error', extractErrorMessage(err));
-      } finally {
-        setSavingPort(false);
-      }
-    },
-    [applySnapshot, pushToast],
-  );
-
-  /** 在落地卡片里一键粘贴住宅 IP / 分享链接并立即返回节点名 */
-  const quickImportLanding = useCallback(
-    async (
-      rawInput: string,
-      protocolHint: 'socks5' | 'http',
-      customName: string | null,
-    ): Promise<string | null> => {
-      setQuickImporting(true);
-      try {
-        const result = await tauriBridge.quickImportLandingNode(
-          rawInput,
-          protocolHint,
-          customName,
+      } else {
+        pushToast(
+          'success',
+          running
+            ? `端口 ${input.port} 已创建并开始监听`
+            : `端口 ${input.port} 已创建，启动内核后开始监听`,
         );
-        applySnapshot(result.snapshot);
-        pushToast('success', `已识别并导入落地节点「${result.nodeName}」`);
-        return result.nodeName;
-      } catch (err) {
-        pushToast('error', extractErrorMessage(err));
-        return null;
-      } finally {
-        setQuickImporting(false);
       }
-    },
-    [applySnapshot, pushToast],
-  );
+    } catch (err) {
+      pushToast('error', extractErrorMessage(err));
+    } finally {
+      setSavingPort(false);
+    }
+  }, [draft, savingPort, config.nodes, portCheck, applySnapshot, pushToast]);
 
-  const togglePort = useCallback(
-    async (portId: string, enabled: boolean) => {
-      setTogglingIds((prev) => ({ ...prev, [portId]: true }));
+  // ───────────── 统一节点选择器 ─────────────
+
+  /** 行内点胶囊：打开某端口某一跳的选择器 */
+  const openRowPicker = useCallback((portId: string, hopIndex: number) => {
+    setPickerTarget({ source: 'row', portId, hopIndex });
+  }, []);
+
+  /** 抽屉内「更换」：替换某一跳 */
+  const openEditorReplacePicker = useCallback((index: number) => {
+    setPickerTarget({ source: 'editor', action: 'replace', index });
+  }, []);
+
+  /** 抽屉内「+」：在某个位置插入新跳（选中节点才真正插入） */
+  const openEditorInsertPicker = useCallback((index: number) => {
+    setPickerTarget({ source: 'editor', action: 'insert', index });
+  }, []);
+
+  const closePicker = useCallback(() => setPickerTarget(null), []);
+
+  const picker: PickerState | null = useMemo(() => {
+    if (!pickerTarget) return null;
+    if (pickerTarget.source === 'row') {
+      const mapping = config.ports.find((p) => p.id === pickerTarget.portId);
+      if (!mapping) return null;
+      const hops = getEffectiveHops(mapping);
+      if (pickerTarget.hopIndex >= hops.length) return null;
+      return {
+        target: pickerTarget,
+        ...buildPickerMeta(hops, pickerTarget.hopIndex, false, mapping.port),
+      };
+    }
+    if (!draft) return null;
+    const inserting = pickerTarget.action === 'insert';
+    return {
+      target: pickerTarget,
+      ...buildPickerMeta(draft.hops, pickerTarget.index, inserting, null),
+    };
+  }, [pickerTarget, config.ports, draft]);
+
+  /** 行内热切：固定节点走 switchPortHop，自动模式提交整条端口配置 */
+  const applyRowPick = useCallback(
+    async (portId: string, hopIndex: number, hop: ChainHop) => {
+      const mapping = config.ports.find((p) => p.id === portId);
+      if (!mapping) return;
+      const hops = getEffectiveHops(mapping);
+      const role = getHopRole(hopIndex, hops.length);
+      setBusy(portId, true);
       try {
-        const snapshot = await tauriBridge.togglePort(portId, enabled);
+        let snapshot: AppSnapshot;
+        if (hop.mode === 'fixed' && hop.nodeName) {
+          snapshot = await tauriBridge.switchPortHop(portId, hopIndex, hop.nodeName);
+        } else {
+          const nextHops = hops.map((h, i) => (i === hopIndex ? hop : h));
+          snapshot = await tauriBridge.upsertPort(mappingToUpsertInput(mapping, nextHops));
+        }
         applySnapshot(snapshot);
+        pushToast(
+          'success',
+          `端口 ${mapping.port} 的${role.short}已切到「${describeHopChoice(hop)}」`,
+        );
       } catch (err) {
         pushToast('error', extractErrorMessage(err));
       } finally {
-        setTogglingIds((prev) => ({ ...prev, [portId]: false }));
+        setBusy(portId, false);
       }
     },
-    [applySnapshot, pushToast],
+    [config.ports, applySnapshot, pushToast, setBusy],
   );
 
-  const switchHop = useCallback(
-    async (portId: string, hopIndex: number, nodeName: string) => {
+  /** 选择器选中后的统一入口：行内立即生效；抽屉内只改草稿 */
+  const applyPick = useCallback(
+    (hop: ChainHop) => {
+      const target = pickerTarget;
+      if (!target) return;
       setPickerTarget(null);
-      setTogglingIds((prev) => ({ ...prev, [portId]: true }));
+      if (target.source === 'row') {
+        void applyRowPick(target.portId, target.hopIndex, hop);
+        return;
+      }
+      setDraft((cur) => {
+        if (!cur) return cur;
+        const hops =
+          target.action === 'insert'
+            ? insertEditorHop(cur.hops, target.index, hop)
+            : replaceEditorHop(cur.hops, target.index, hop);
+        return { ...cur, hops };
+      });
+    },
+    [pickerTarget, applyRowPick],
+  );
+
+  // ───────────── 端口行操作 ─────────────
+
+  /** 启停端口；有节点已被移除时拦住启用 */
+  const togglePort = useCallback(
+    async (row: PortRowViewModel, enabled: boolean) => {
+      const { mapping } = row;
+      if (enabled && row.hasMissingNode) {
+        pushToast('warn', `端口 ${mapping.port} 有节点已被移除，请先点红色标签重选`);
+        return;
+      }
+      setBusy(mapping.id, true);
       try {
-        const snapshot = await tauriBridge.switchPortHop(portId, hopIndex, nodeName);
+        const snapshot = await tauriBridge.togglePort(mapping.id, enabled);
         applySnapshot(snapshot);
-        pushToast('success', `已即时切换至「${nodeName}」`);
       } catch (err) {
         pushToast('error', extractErrorMessage(err));
       } finally {
-        setTogglingIds((prev) => ({ ...prev, [portId]: false }));
+        setBusy(mapping.id, false);
       }
     },
-    [applySnapshot, pushToast],
+    [applySnapshot, pushToast, setBusy],
   );
 
+  /** 删除端口：立即删除，轻提示里可「撤销」（用原配置重新创建，排到列表末尾） */
   const deletePort = useCallback(
     async (mapping: PortMapping) => {
-      setDeletingPortId(mapping.id);
+      setDeletingId(mapping.id);
       try {
         const snapshot = await tauriBridge.deletePort(mapping.id);
         applySnapshot(snapshot);
-        pushToast('info', `已删除端口 ${mapping.port}`);
+        pushToast('info', `已删除端口 ${mapping.port}`, {
+          label: '撤销',
+          onClick: () => {
+            void (async () => {
+              try {
+                const restored = await tauriBridge.upsertPort(
+                  mappingToUpsertInput(mapping, undefined, false),
+                );
+                applySnapshot(restored);
+                pushToast('success', `已恢复端口 ${mapping.port}`);
+              } catch (err) {
+                pushToast('error', `恢复失败：${extractErrorMessage(err)}`);
+              }
+            })();
+          },
+        });
       } catch (err) {
         pushToast('error', extractErrorMessage(err));
       } finally {
-        setDeletingPortId(null);
+        setDeletingId(null);
       }
     },
     [applySnapshot, pushToast],
   );
 
-  const copyAddress = useCallback(
-    async (
-      mapping: PortMapping,
-      options?: { useLanIp?: boolean; scheme?: 'none' | 'http' | 'socks5' },
-    ) => {
-      const addr = buildProxyAddress(mapping, {
-        useLanIp: options?.useLanIp,
-        lanIp: kernel.lanIp,
-        scheme: options?.scheme ?? 'none',
-      });
+  /** 复制地址到剪贴板，并在按钮上短暂显示「已复制」 */
+  const copyText = useCallback(
+    async (mapping: PortMapping, text: string) => {
       try {
-        await copyToClipboard(addr);
+        await copyToClipboard(text);
         setCopiedId(mapping.id);
-        pushToast('success', `已复制代理地址：${addr}`);
+        pushToast('success', `已复制 ${text}`);
         window.setTimeout(() => {
           setCopiedId((cur) => (cur === mapping.id ? null : cur));
         }, 1800);
@@ -402,60 +431,64 @@ export function usePortsViewModel({
         pushToast('error', '复制失败，请手动复制端口地址');
       }
     },
-    [kernel.lanIp, pushToast],
+    [pushToast],
   );
 
-  /** 测试端口延迟（链式端口直测整条链端到端延迟，单跳端口测活跃出口节点） */
+  /** 测试端口延迟（链式端口测整条链端到端延迟，单跳端口测出口节点） */
   const testRowDelay = useCallback(
     async (row: PortRowViewModel) => {
-      if (!row.mapping.enabled) return;
-      if (kernel.state !== 'running') {
-        pushToast('warn', '内核未运行，请先启动内核后再测速');
-        return;
-      }
-
-      setTestingPortIds((prev) => ({ ...prev, [row.mapping.id]: true }));
+      if (row.delayUnavailable) return;
+      setTestingIds((prev) => ({ ...prev, [row.mapping.id]: true }));
       try {
         const snapshot = await tauriBridge.testPortDelay(row.mapping.id);
         applySnapshot(snapshot);
       } catch (err) {
         pushToast('error', `测速失败：${extractErrorMessage(err)}`);
       } finally {
-        setTestingPortIds((prev) => ({ ...prev, [row.mapping.id]: false }));
+        setTestingIds((prev) => ({ ...prev, [row.mapping.id]: false }));
       }
     },
-    [kernel.state, applySnapshot, pushToast],
+    [applySnapshot, pushToast],
   );
 
   return {
     rows,
+    summary,
     nodes: config.nodes,
+    subscriptions: config.subscriptions,
     kernelState: kernel.state,
+    kernelErrorMessage: kernel.errorMessage,
     kernelBusy,
     startKernel,
     openImport,
     lanIp: kernel.lanIp,
-    suggestedPort,
-    modalOpen,
-    editingPort,
-    preselectedNode,
+
+    // 编辑抽屉
+    draft,
+    editorSession,
+    draftProblems,
     savingPort,
-    quickImporting,
     portCheck,
     checkingPort,
-    pickerTarget,
-    deletingPortId,
-    setPickerTarget,
-    openCreateModal,
-    openEditModal,
-    closeModal,
-    checkPortAvailability,
-    savePort,
-    quickImportLanding,
+    openCreateEditor,
+    openEditEditor,
+    closeEditor,
+    updateDraft,
+    removeDraftHop,
+    saveDraft,
+
+    // 节点选择器
+    picker,
+    openRowPicker,
+    openEditorReplacePicker,
+    openEditorInsertPicker,
+    closePicker,
+    applyPick,
+
+    // 端口行
     togglePort,
-    switchHop,
     deletePort,
-    copyAddress,
+    copyText,
     testRowDelay,
   };
 }

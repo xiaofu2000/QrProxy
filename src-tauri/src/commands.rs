@@ -289,7 +289,7 @@ pub async fn switch_port_hop(
     build_snapshot(&state).await
 }
 
-/// 落地卡片快捷粘贴住宅 IP / 节点链接并导入节点池
+/// 「导入节点」弹窗快捷粘贴住宅 IP / 落地代理并导入节点池
 #[tauri::command]
 pub async fn quick_import_landing_node(
     state: State<'_, AppState>,

@@ -57,7 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               type="button"
               onClick={() => onSelectTab(item.id)}
               aria-current={isActive ? 'page' : undefined}
-              className="group flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-[14px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-500"
+              className="flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-[14px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-500"
               style={{
                 backgroundColor: isActive ? 'var(--bg-active-nav)' : 'transparent',
                 color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',

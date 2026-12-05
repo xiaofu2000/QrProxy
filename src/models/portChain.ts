@@ -159,8 +159,6 @@ export function getUsedNodeNames(
 export interface PickerMeta {
   title: string;
   subtitle: string;
-  /** 目标跳的角色称呼 */
-  role: HopRole;
   /** 只有第 1 跳允许自动选最快 */
   autoAllowed: boolean;
   /** 被替换的当前跳；插入新跳时为 null */
@@ -194,7 +192,6 @@ export function buildPickerMeta(
     title,
     subtitle:
       rowPort !== null ? '选中后立即生效，不影响其他端口' : '保存端口后生效',
-    role,
     autoAllowed: index === 0,
     currentHop,
     usedNodeNames: getUsedNodeNames(hops, inserting ? null : index),

@@ -136,9 +136,9 @@ export function usePortsViewModel({
   // 响应从「节点」页发起的「用它建端口」：预填该节点
   useEffect(() => {
     if (!pendingBindNode) return;
-    openDraft(createNewDraft(suggestNextPort(config.ports), pendingBindNode));
+    openDraft(createNewDraft(suggestedPort, pendingBindNode));
     clearPendingBindNode();
-  }, [pendingBindNode, clearPendingBindNode, config.ports, openDraft]);
+  }, [pendingBindNode, clearPendingBindNode, suggestedPort, openDraft]);
 
   const rows: PortRowViewModel[] = useMemo(() => {
     const base = buildPortRows(config.ports, config.nodes, portStats, kernelRunning);

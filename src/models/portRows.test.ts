@@ -57,12 +57,10 @@ const nodes = [node('香港 01'), node('日本 01'), node('ATT 家宽 01')];
 describe('portRows 端口行模型', () => {
   it('单跳固定端口：胶囊角色为「出口」，监听中显示延迟与空闲', () => {
     const [row] = buildPortRows([port()], nodes, [stats()], true);
-    expect(row.isChain).toBe(false);
     expect(row.hops).toHaveLength(1);
     expect(row.hops[0]).toMatchObject({
       roleLabel: '出口',
       roleLong: '出口节点',
-      isAuto: false,
       autoTag: null,
       label: '香港 01',
       missing: false,
@@ -87,10 +85,8 @@ describe('portRows 端口行模型', () => {
       [stats({ activeChain: ['日本 01', 'ATT 家宽 01'], totalBps: 2048 })],
       true,
     );
-    expect(row.isChain).toBe(true);
     expect(row.hops[0]).toMatchObject({
       roleLabel: '前置',
-      isAuto: true,
       autoTag: '自动 · 日本',
       label: '日本 01',
     });

@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react';
-import type { LogEntry, ToastItem } from '../models/types';
+import type { LogEntry, PushToast } from '../models/types';
 import {
   copyToClipboard,
   extractErrorMessage,
@@ -11,7 +11,7 @@ export type LogLevelFilter = 'all' | 'info' | 'warn' | 'error';
 interface UseLogsViewModelParams {
   logs: LogEntry[];
   clearLogsLocally: () => void;
-  pushToast: (kind: ToastItem['kind'], message: string) => void;
+  pushToast: PushToast;
 }
 
 /**

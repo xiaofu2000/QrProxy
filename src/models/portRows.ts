@@ -15,7 +15,6 @@ export interface PortHopChip {
   /** 角色完整称呼：出口节点 / 前置中转 / 二级中转 / 落地出口 */
   roleLong: string;
   isExit: boolean;
-  isAuto: boolean;
   /** 自动模式的地区标签，如「自动 · 日本」；固定模式为 null */
   autoTag: string | null;
   /** 胶囊主体文字：固定节点名 / 自动选中的节点名 / 「节点已移除，点此重选」 */
@@ -27,7 +26,6 @@ export interface PortHopChip {
 /** 端口行的静态展示模型（不含测速中、切换中等瞬时状态） */
 export interface PortRowModel {
   mapping: PortMapping;
-  isChain: boolean;
   hops: PortHopChip[];
   /** 端口启用且内核在运行，真正在监听 */
   listening: boolean;
@@ -85,7 +83,6 @@ export function buildPortRows(
         roleLabel: role.short,
         roleLong: role.long,
         isExit: idx === count - 1,
-        isAuto,
         autoTag: isAuto ? `自动 · ${regionLabel(hop.regionFilter)}` : null,
         label,
         missing,
@@ -129,7 +126,6 @@ export function buildPortRows(
 
     return {
       mapping,
-      isChain,
       hops,
       listening,
       hasMissingNode,

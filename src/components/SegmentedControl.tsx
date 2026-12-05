@@ -19,8 +19,8 @@ interface SegmentedControlProps<T extends string> {
 }
 
 /**
- * 分段选择控件：在少量互斥选项间切换（排序方式、日志级别、主题、协议等）。
- * 全应用统一用这一个，不要在各视图里手写一组按钮。
+ * 分段选择控件：在少量互斥选项间切换（排序方式、主题、协议、选择方式等）。
+ * 新增这类切换时统一用这一个（日志页的级别过滤是重设计前的独立样式，暂未迁移）。
  */
 export function SegmentedControl<T extends string>({
   ariaLabel,

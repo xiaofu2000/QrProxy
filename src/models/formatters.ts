@@ -30,7 +30,7 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     idx += 1;
   }
-  const digits = idx >= 3 ? 1 : idx >= 2 ? 1 : 0;
+  const digits = idx >= 2 ? 1 : 0;
   return `${value.toFixed(digits)} ${units[idx]}`;
 }
 
@@ -156,7 +156,6 @@ export function suggestNextPort(ports: PortMapping[]): number {
 
 /** 侧边栏底部展示的订阅汇总模型 */
 export interface SidebarSubscriptionSummary {
-  hasSubscriptions: boolean;
   hasTrafficInfo: boolean;
   remainingText: string;
   expireText: string;
@@ -172,7 +171,6 @@ export function aggregateSubscriptionSummary(
 ): SidebarSubscriptionSummary {
   if (subscriptions.length === 0) {
     return {
-      hasSubscriptions: false,
       hasTrafficInfo: false,
       remainingText: '暂未添加订阅',
       expireText: '前往「节点」页导入',
@@ -202,7 +200,6 @@ export function aggregateSubscriptionSummary(
   if (!hasTrafficInfo) {
     const totalNodes = subscriptions.reduce((acc, s) => acc + s.nodeCount, 0);
     return {
-      hasSubscriptions: true,
       hasTrafficInfo: false,
       remainingText: `共 ${totalNodes} 个节点`,
       expireText: earliestExpire ? formatExpireDate(earliestExpire, nowMs) : '不限流量',
@@ -214,7 +211,6 @@ export function aggregateSubscriptionSummary(
   const usedRatio = totalQuota > 0 ? Math.min(1, totalUsed / totalQuota) : 0;
 
   return {
-    hasSubscriptions: true,
     hasTrafficInfo: true,
     remainingText: `剩余 ${formatBytes(remaining)}`,
     expireText: formatExpireDate(earliestExpire, nowMs),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 qrProxy 图标的六个候选（1024×1024 SVG，macOS 图标网格：机身 824 居中）。
+"""生成 QrProxy 图标的六个候选（1024×1024 SVG，macOS 图标网格：机身 824 居中）。
 用法：python3 design-demos/logo/build.py
 """
 import os

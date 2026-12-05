@@ -32,7 +32,7 @@ pub async fn fetch_subscription(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("clash.meta/1.19 qrProxy/0.1")
+        .user_agent("clash.meta/1.19 QrProxy/0.1")
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败：{}", e))?;
 

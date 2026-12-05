@@ -14,5 +14,6 @@ Thumbs.db
 .idea/
 *.log
 
-# 本地代码索引
+# 本地代码索引与工具目录
 .codegraph/
+.claude/

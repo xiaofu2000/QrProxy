@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "qrProxy",
+  "productName": "QrProxy",
   "version": "0.1.0",
   "identifier": "com.qrproxy.desktop",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "qrProxy · VPN 端口管理",
+        "title": "QrProxy",
         "width": 980,
         "height": 660,
         "minWidth": 820,

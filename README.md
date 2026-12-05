@@ -1,4 +1,4 @@
-# qrProxy · VPN 端口管理
+# QrProxy
 
 基于 **mihomo（Clash Meta）** 内核与 **Tauri v2 + React + TypeScript** 构建的轻量桌面应用（支持 macOS 与 Windows），专注**按端口分流**：为不同浏览器、脚本或工具开启独立的本地 HTTP/SOCKS5 代理端口，每个端口绑死一个指定出口节点或地区测速组，**绝不修改系统代理，也不安装虚拟网卡**。
 
@@ -67,3 +67,7 @@ npm run tauri:build
 ## Windows 与 macOS 双端打包
 
 仓库已内置 [.github/workflows/release.yml](.github/workflows/release.yml)：推送 `v*` 标签或手动触发 workflow，即可在云端自动下载对应平台的 `mihomo` 内核并产出 macOS（Apple Silicon / Intel）与 Windows（x64）安装包。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

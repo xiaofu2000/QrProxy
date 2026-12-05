@@ -108,14 +108,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             className="text-[15px] font-semibold tracking-tight"
             style={{ color: 'var(--text-primary)' }}
           >
-            VPN 端口管理
+            QrProxy
           </h1>
-          <span
-            className="text-[11px] font-medium"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            qrProxy
-          </span>
         </div>
       </div>
 

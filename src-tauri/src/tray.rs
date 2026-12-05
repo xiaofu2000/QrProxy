@@ -31,7 +31,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
 
     let mut builder = TrayIconBuilder::with_id("qrproxy-tray")
         .menu(&menu)
-        .tooltip("qrProxy · VPN 端口管理")
+        .tooltip("QrProxy")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_SHOW => {

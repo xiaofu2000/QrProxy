@@ -105,7 +105,7 @@ pub fn run() {
             commands::open_data_dir,
         ])
         .build(tauri::generate_context!())
-        .expect("构建 qrProxy Tauri 应用失败");
+        .expect("构建 QrProxy Tauri 应用失败");
 
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {

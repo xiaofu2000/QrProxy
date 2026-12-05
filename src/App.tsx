@@ -17,7 +17,7 @@ import { PortsView } from './views/PortsView';
 import { SettingsView } from './views/SettingsView';
 
 /**
- * qrProxy 根视图：仅负责装配各模块 ViewModel 与对应 View，不包含业务逻辑。
+ * QrProxy 根视图：仅负责装配各模块 ViewModel 与对应 View，不包含业务逻辑。
  * 导航为 4 项（端口 / 节点 / 日志 / 设置）：订阅来源并入「节点」页；
  * 内核启停在顶栏；「导入节点」弹窗全局唯一，由各页面通过 openImport 调起。
  */

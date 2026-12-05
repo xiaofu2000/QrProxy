@@ -2,6 +2,19 @@
 
 基于 **mihomo（Clash Meta）** 内核与 **Tauri v2 + React + TypeScript** 构建的轻量桌面应用（支持 macOS 与 Windows），专注**按端口分流**：为不同浏览器、脚本或工具开启独立的本地 HTTP/SOCKS5 代理端口，每个端口绑死一个指定出口节点或地区测速组，**绝不修改系统代理，也不安装虚拟网卡**。
 
+## 下载与安装
+
+前往 [Releases 页面](https://github.com/xiaofu2000/QrProxy/releases) 下载对应平台的预构建安装包（已内置 `mihomo` 内核，开箱即用）：
+
+- **macOS (Apple Silicon / M 系列)**：`QrProxy_*_aarch64.dmg`
+- **macOS (Intel)**：`QrProxy_*_x64.dmg`
+- **Windows (x64)**：`QrProxy_*_x64-setup.exe` 或 `QrProxy_*_x64_*.msi`
+
+> **macOS 首次启动说明**：开源版暂未进行 Apple 开发者公证，若首次打开提示“已损坏”或“无法验证开发者”，拖入「应用程序」后在终端执行一次：
+> ```bash
+> xattr -cr /Applications/QrProxy.app
+> ```
+
 ## 核心特性
 
 - **一端口一出口，端口内不分流**：每个本地端口使用 mihomo `mixed` listener（同时兼容 HTTP 与 SOCKS5），进入该端口的全部流量强制走选定节点。

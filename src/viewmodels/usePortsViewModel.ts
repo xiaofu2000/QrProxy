@@ -15,7 +15,7 @@ import type {
   PortRuntimeStats,
   PortUpsertInput,
   ProxyNode,
-  ToastItem,
+  PushToast,
 } from '../models/types';
 import {
   copyToClipboard,
@@ -63,12 +63,19 @@ export interface HopPickerTarget {
 interface UsePortsViewModelParams {
   config: AppConfig;
   kernel: KernelStatus;
+  /** 内核启动/停止请求进行中（端口页「内核未运行」横幅用） */
+  kernelBusy: boolean;
+  /** 启动内核（端口页横幅上的按钮） */
+  startKernel: () => void;
+  /** 打开全局「导入节点」弹窗（节点选择器底部入口用） */
+  openImport: () => void;
   portStats: PortRuntimeStats[];
   pendingBindNode: string | null;
   clearPendingBindNode: () => void;
   applySnapshot: (snapshot: AppSnapshot) => void;
   updateSingleNodeInConfig: (node: ProxyNode) => void;
-  pushToast: (kind: ToastItem['kind'], message: string) => void;
+  /** 第三个参数可带操作按钮，如删除端口后的「撤销」 */
+  pushToast: PushToast;
 }
 
 /**
@@ -77,6 +84,9 @@ interface UsePortsViewModelParams {
 export function usePortsViewModel({
   config,
   kernel,
+  kernelBusy,
+  startKernel,
+  openImport,
   portStats,
   pendingBindNode,
   clearPendingBindNode,
@@ -420,6 +430,10 @@ export function usePortsViewModel({
   return {
     rows,
     nodes: config.nodes,
+    kernelState: kernel.state,
+    kernelBusy,
+    startKernel,
+    openImport,
     lanIp: kernel.lanIp,
     suggestedPort,
     modalOpen,

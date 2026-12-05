@@ -2,12 +2,10 @@ import React from 'react';
 import {
   FolderOpen,
   Loader2,
-  Play,
   RotateCw,
   Save,
   SearchCheck,
   ShieldCheck,
-  Square,
 } from 'lucide-react';
 import { Switch } from '../components/Switch';
 import type { CloseBehavior, ThemeMode } from '../models/types';
@@ -18,7 +16,7 @@ interface SettingsViewProps {
 }
 
 /**
- * 设置与内核管理视图
+ * 设置视图（内核启停已移到顶栏；本页只保留内核路径与检测）
  */
 export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
   const { draft, kernel } = vm;
@@ -78,46 +76,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
               </p>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              {kernel.state !== 'running' ? (
-                <button
-                  type="button"
-                  disabled={vm.kernelBusy}
-                  onClick={vm.startKernel}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
-                  style={{ backgroundColor: 'var(--accent)' }}
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>启动</span>
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    disabled={vm.kernelBusy}
-                    onClick={vm.restartKernel}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium hover:bg-black/[0.03] disabled:opacity-50"
-                    style={{
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                    <span>重启</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={vm.kernelBusy}
-                    onClick={vm.stopKernel}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium text-red-600 hover:bg-red-500/10 disabled:opacity-50"
-                    style={{ borderColor: 'var(--border-strong)' }}
-                  >
-                    <Square className="h-3 w-3" />
-                    <span>停止</span>
-                  </button>
-                </>
-              )}
-            </div>
           </div>
 
           <div className="mt-3.5">

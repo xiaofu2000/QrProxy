@@ -4,7 +4,7 @@ import type {
   AppSnapshot,
   KernelStatus,
   NetworkInterfaceInfo,
-  ToastItem,
+  PushToast,
 } from '../models/types';
 import { extractErrorMessage, tauriBridge } from '../services/tauriBridge';
 
@@ -12,25 +12,23 @@ interface UseSettingsViewModelParams {
   settings: AppSettings;
   kernel: KernelStatus;
   dataDir: string;
-  setKernel: (status: KernelStatus) => void;
   applySnapshot: (snapshot: AppSnapshot) => void;
-  pushToast: (kind: ToastItem['kind'], message: string) => void;
+  pushToast: PushToast;
 }
 
 /**
- * 设置视图 ViewModel：负责常规配置修改、mihomo 内核路径检测与启停控制
+ * 设置视图 ViewModel：负责常规配置修改与 mihomo 内核路径检测
+ * （内核启停已上移到 useAppViewModel，由顶栏控制）
  */
 export function useSettingsViewModel({
   settings,
   kernel,
   dataDir,
-  setKernel,
   applySnapshot,
   pushToast,
 }: UseSettingsViewModelParams) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
-  const [kernelBusy, setKernelBusy] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeMessage, setProbeMessage] = useState<string | null>(null);
   const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterfaceInfo[]>([]);
@@ -118,45 +116,6 @@ export function useSettingsViewModel({
     }
   }, [draft.mihomoPath, pushToast]);
 
-  const startKernel = useCallback(async () => {
-    setKernelBusy(true);
-    try {
-      const st = await tauriBridge.startKernel();
-      setKernel(st);
-      pushToast('success', 'mihomo 内核已启动');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setKernelBusy(false);
-    }
-  }, [pushToast, setKernel]);
-
-  const stopKernel = useCallback(async () => {
-    setKernelBusy(true);
-    try {
-      const st = await tauriBridge.stopKernel();
-      setKernel(st);
-      pushToast('info', 'mihomo 内核已停止，全部端口已释放');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setKernelBusy(false);
-    }
-  }, [pushToast, setKernel]);
-
-  const restartKernel = useCallback(async () => {
-    setKernelBusy(true);
-    try {
-      const st = await tauriBridge.restartKernel();
-      setKernel(st);
-      pushToast('success', 'mihomo 内核已重启');
-    } catch (err) {
-      pushToast('error', extractErrorMessage(err));
-    } finally {
-      setKernelBusy(false);
-    }
-  }, [pushToast, setKernel]);
-
   const openDataDir = useCallback(async () => {
     try {
       await tauriBridge.openDataDir();
@@ -171,7 +130,6 @@ export function useSettingsViewModel({
     dataDir,
     isDirty,
     saving,
-    kernelBusy,
     probing,
     probeMessage,
     networkInterfaces,
@@ -180,9 +138,6 @@ export function useSettingsViewModel({
     updateField,
     saveSettings,
     probeBinary,
-    startKernel,
-    stopKernel,
-    restartKernel,
     openDataDir,
   };
 }

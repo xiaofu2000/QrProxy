@@ -1,8 +1,10 @@
 import React from 'react';
 import { HeaderBar } from './components/HeaderBar';
+import { ImportDialog } from './components/ImportDialog';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
 import { useAppViewModel } from './viewmodels/useAppViewModel';
+import { useImportViewModel } from './viewmodels/useImportViewModel';
 import { useLogsViewModel } from './viewmodels/useLogsViewModel';
 import { useNodesViewModel } from './viewmodels/useNodesViewModel';
 import { usePortsViewModel } from './viewmodels/usePortsViewModel';
@@ -12,10 +14,11 @@ import { LogsView } from './views/LogsView';
 import { NodesView } from './views/NodesView';
 import { PortsView } from './views/PortsView';
 import { SettingsView } from './views/SettingsView';
-import { SubscriptionsView } from './views/SubscriptionsView';
 
 /**
- * qrProxy 根视图：仅负责装配各模块 ViewModel 与对应 View，不包含业务逻辑
+ * qrProxy 根视图：仅负责装配各模块 ViewModel 与对应 View，不包含业务逻辑。
+ * 导航为 4 项（端口 / 节点 / 日志 / 设置）：订阅来源并入「节点」页；
+ * 内核启停在顶栏；「导入节点」弹窗全局唯一，由各页面通过 openImport 调起。
  */
 export const App: React.FC = () => {
   const appVm = useAppViewModel();
@@ -23,11 +26,14 @@ export const App: React.FC = () => {
   const portsVm = usePortsViewModel({
     config: appVm.config,
     kernel: appVm.kernel,
+    kernelBusy: appVm.kernelBusy,
+    startKernel: appVm.startKernel,
     portStats: appVm.portStats,
     pendingBindNode: appVm.pendingBindNode,
     clearPendingBindNode: appVm.clearPendingBindNode,
     applySnapshot: appVm.applySnapshot,
     updateSingleNodeInConfig: appVm.updateSingleNodeInConfig,
+    openImport: appVm.openImport,
     pushToast: appVm.pushToast,
   });
 
@@ -37,10 +43,20 @@ export const App: React.FC = () => {
     updateNodesInConfig: appVm.updateNodesInConfig,
     updateSingleNodeInConfig: appVm.updateSingleNodeInConfig,
     requestBindPortForNode: appVm.requestBindPortForNode,
+    applySnapshot: appVm.applySnapshot,
+    openImport: appVm.openImport,
     pushToast: appVm.pushToast,
   });
 
   const subscriptionsVm = useSubscriptionsViewModel({
+    config: appVm.config,
+    applySnapshot: appVm.applySnapshot,
+    pushToast: appVm.pushToast,
+  });
+
+  const importVm = useImportViewModel({
+    open: appVm.importOpen,
+    onClose: appVm.closeImport,
     config: appVm.config,
     applySnapshot: appVm.applySnapshot,
     pushToast: appVm.pushToast,
@@ -56,7 +72,6 @@ export const App: React.FC = () => {
     settings: appVm.config.settings,
     kernel: appVm.kernel,
     dataDir: appVm.dataDir,
-    setKernel: appVm.setKernel,
     applySnapshot: appVm.applySnapshot,
     pushToast: appVm.pushToast,
   });
@@ -70,7 +85,11 @@ export const App: React.FC = () => {
     >
       <HeaderBar
         kernel={appVm.kernel}
-        onStatusClick={() => appVm.setActiveTab('settings')}
+        kernelBusy={appVm.kernelBusy}
+        onStartKernel={appVm.startKernel}
+        onStopKernel={appVm.stopKernel}
+        onRestartKernel={appVm.restartKernel}
+        onViewLogs={() => appVm.setActiveTab('logs')}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -89,22 +108,22 @@ export const App: React.FC = () => {
           {appVm.activeTab === 'ports' && (
             <PortsView
               vm={portsVm}
-              onGoToSubscriptions={() => appVm.setActiveTab('subscriptions')}
+              onGoToNodes={() => appVm.setActiveTab('nodes')}
             />
           )}
           {appVm.activeTab === 'nodes' && (
             <NodesView
               vm={nodesVm}
-              onGoToSubscriptions={() => appVm.setActiveTab('subscriptions')}
+              subsVm={subscriptionsVm}
+              onGoToPorts={() => appVm.setActiveTab('ports')}
             />
-          )}
-          {appVm.activeTab === 'subscriptions' && (
-            <SubscriptionsView vm={subscriptionsVm} />
           )}
           {appVm.activeTab === 'logs' && <LogsView vm={logsVm} />}
           {appVm.activeTab === 'settings' && <SettingsView vm={settingsVm} />}
         </main>
       </div>
+
+      <ImportDialog vm={importVm} />
 
       <ToastContainer toasts={appVm.toasts} onDismiss={appVm.dismissToast} />
     </div>

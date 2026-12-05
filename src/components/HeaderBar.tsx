@@ -4,15 +4,21 @@ import type { KernelStatus } from '../models/types';
 
 interface HeaderBarProps {
   kernel: KernelStatus;
-  onStatusClick: () => void;
+  /** 启动/停止/重启请求进行中 */
+  kernelBusy: boolean;
+  onStartKernel: () => void;
+  onStopKernel: () => void;
+  onRestartKernel: () => void;
+  onViewLogs: () => void;
 }
 
 /**
  * 顶部状态栏：左侧显示应用标识与标题，右侧展示 mihomo 内核实时运行状态徽章
+ * （公共约定：props 已固定；徽章点开的内核控制浮层待实现，暂时点击跳到日志）
  */
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   kernel,
-  onStatusClick,
+  onViewLogs: onStatusClick,
 }) => {
   const statusMeta = (() => {
     switch (kernel.state) {

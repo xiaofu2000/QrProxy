@@ -1,5 +1,5 @@
 import React from 'react';
-import { Cable, Globe, Rss, ScrollText, Settings } from 'lucide-react';
+import { Cable, Globe, ScrollText, Settings } from 'lucide-react';
 import type { SidebarSubscriptionSummary } from '../models/formatters';
 import type { NavTab } from '../models/types';
 
@@ -18,7 +18,6 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'ports', label: '端口', icon: Cable },
   { id: 'nodes', label: '节点', icon: Globe },
-  { id: 'subscriptions', label: '订阅', icon: Rss },
   { id: 'logs', label: '日志', icon: ScrollText },
   { id: 'settings', label: '设置', icon: Settings },
 ];
@@ -90,7 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* 左下角订阅剩余流量与到期时间 */}
       <button
         type="button"
-        onClick={() => onSelectTab('subscriptions')}
+        onClick={() => onSelectTab('nodes')}
         className="w-full cursor-pointer border-t pt-3.5 text-left transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
         style={{ borderColor: 'var(--border-subtle)' }}
         title="查看和管理订阅"

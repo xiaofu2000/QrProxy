@@ -7,6 +7,7 @@ import type {
   NavTab,
   PortRuntimeStats,
   ProxyNode,
+  PushToast,
   ThemeMode,
   ToastItem,
 } from '../models/types';
@@ -53,7 +54,8 @@ function applyDocumentTheme(theme: ThemeMode): void {
 }
 
 /**
- * 全局应用协调 ViewModel：统一管理快照状态、事件监听、实时速率轮询、主题与轻提示
+ * 全局应用协调 ViewModel：统一管理快照状态、事件监听、实时速率轮询、主题、轻提示、
+ * 内核启停（顶栏与端口页共用）以及全局「导入节点」弹窗的开关
  */
 export function useAppViewModel() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
@@ -65,6 +67,8 @@ export function useAppViewModel() {
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pendingBindNode, setPendingBindNode] = useState<string | null>(null);
+  const [kernelBusy, setKernelBusy] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
 
   const toastSeqRef = useRef(1);
 
@@ -72,16 +76,15 @@ export function useAppViewModel() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const pushToast = useCallback(
-    (kind: ToastItem['kind'], message: string) => {
-      const id = toastSeqRef.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, kind === 'error' ? 4500 : 2800);
-    },
-    [],
-  );
+  const pushToast: PushToast = useCallback((kind, message, action) => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, message, action }]);
+    // 带操作按钮（如「撤销」）的提示多停留一会儿，给用户反应时间
+    const ttl = action ? 6000 : kind === 'error' ? 4500 : 2800;
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, ttl);
+  }, []);
 
   const applySnapshot = useCallback((snapshot: AppSnapshot) => {
     setConfig(snapshot.config);
@@ -216,21 +219,49 @@ export function useAppViewModel() {
     setPendingBindNode(null);
   }, []);
 
-  const quickToggleKernel = useCallback(async () => {
+  /** 启动内核（顶栏状态按钮与端口页横幅共用） */
+  const startKernel = useCallback(async () => {
+    setKernelBusy(true);
     try {
-      if (kernel.state === 'running') {
-        const st = await tauriBridge.restartKernel();
-        setKernel(st);
-        pushToast('success', 'mihomo 内核已重启');
-      } else {
-        const st = await tauriBridge.startKernel();
-        setKernel(st);
-        pushToast('success', 'mihomo 内核已启动');
-      }
+      const st = await tauriBridge.startKernel();
+      setKernel(st);
+      pushToast('success', 'mihomo 内核已启动');
     } catch (err) {
       pushToast('error', extractErrorMessage(err));
+    } finally {
+      setKernelBusy(false);
     }
-  }, [kernel.state, pushToast]);
+  }, [pushToast]);
+
+  const stopKernel = useCallback(async () => {
+    setKernelBusy(true);
+    try {
+      const st = await tauriBridge.stopKernel();
+      setKernel(st);
+      pushToast('info', 'mihomo 内核已停止，全部端口已释放');
+    } catch (err) {
+      pushToast('error', extractErrorMessage(err));
+    } finally {
+      setKernelBusy(false);
+    }
+  }, [pushToast]);
+
+  const restartKernel = useCallback(async () => {
+    setKernelBusy(true);
+    try {
+      const st = await tauriBridge.restartKernel();
+      setKernel(st);
+      pushToast('success', 'mihomo 内核已重启');
+    } catch (err) {
+      pushToast('error', extractErrorMessage(err));
+    } finally {
+      setKernelBusy(false);
+    }
+  }, [pushToast]);
+
+  /** 打开/关闭全局唯一的「导入节点」弹窗（节点页与节点选择器共用） */
+  const openImport = useCallback(() => setImportOpen(true), []);
+  const closeImport = useCallback(() => setImportOpen(false), []);
 
   const clearLogsLocally = useCallback(() => {
     setLogs([]);
@@ -256,7 +287,13 @@ export function useAppViewModel() {
     pendingBindNode,
     requestBindPortForNode,
     clearPendingBindNode,
-    quickToggleKernel,
+    kernelBusy,
+    startKernel,
+    stopKernel,
+    restartKernel,
+    importOpen,
+    openImport,
+    closeImport,
     clearLogsLocally,
   };
 }

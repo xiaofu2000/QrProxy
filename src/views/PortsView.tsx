@@ -25,7 +25,8 @@ import type { usePortsViewModel } from '../viewmodels/usePortsViewModel';
 
 interface PortsViewProps {
   vm: ReturnType<typeof usePortsViewModel>;
-  onGoToSubscriptions: () => void;
+  /** 跳到「节点」页（订阅来源已并入该页） */
+  onGoToNodes: () => void;
 }
 
 /**
@@ -33,7 +34,7 @@ interface PortsViewProps {
  */
 export const PortsView: React.FC<PortsViewProps> = ({
   vm,
-  onGoToSubscriptions,
+  onGoToNodes: onGoToSubscriptions,
 }) => {
   const pickerRow = vm.pickerTarget
     ? vm.rows.find((r) => r.mapping.id === vm.pickerTarget!.portId) ?? null

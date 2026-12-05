@@ -102,6 +102,10 @@ export const tauriBridge = {
   deleteSubscription: (subscriptionId: string) =>
     invoke<AppSnapshot>('delete_subscription', { subscriptionId }),
 
+  /** 删除单个节点；依赖它的已启用端口会被后端自动停用 */
+  deleteNode: (nodeName: string) =>
+    invoke<AppSnapshot>('delete_node', { nodeName }),
+
   testNodeDelay: (nodeName: string) =>
     invoke<ProxyNode>('test_node_delay', { nodeName }),
 

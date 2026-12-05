@@ -9,19 +9,21 @@ import {
 } from 'lucide-react';
 import { getDelayLevel } from '../models/formatters';
 import type { useNodesViewModel } from '../viewmodels/useNodesViewModel';
+import type { useSubscriptionsViewModel } from '../viewmodels/useSubscriptionsViewModel';
 
 interface NodesViewProps {
   vm: ReturnType<typeof useNodesViewModel>;
-  onGoToSubscriptions: () => void;
+  /** 订阅来源（刷新、删除、流量与到期信息）并入本页，按来源分组展示节点 */
+  subsVm: ReturnType<typeof useSubscriptionsViewModel>;
+  /** 跳到「端口」页（点击节点上的「已被端口使用」标记时用） */
+  onGoToPorts: () => void;
 }
 
 /**
- * 节点管理与测速视图
+ * 节点管理与测速视图（公共约定：props 已固定；按来源分组的合并页待实现）
  */
-export const NodesView: React.FC<NodesViewProps> = ({
-  vm,
-  onGoToSubscriptions,
-}) => {
+export const NodesView: React.FC<NodesViewProps> = ({ vm }) => {
+  const onGoToSubscriptions = vm.openImport;
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* 头部标题与批量测速 */}

@@ -1,6 +1,12 @@
 import { useCallback, useMemo, useState } from 'react';
 import { getEffectiveHops } from '../models/formatters';
-import type { AppConfig, KernelStatus, ProxyNode, ToastItem } from '../models/types';
+import type {
+  AppConfig,
+  AppSnapshot,
+  KernelStatus,
+  ProxyNode,
+  PushToast,
+} from '../models/types';
 import { extractErrorMessage, tauriBridge } from '../services/tauriBridge';
 
 export type NodeSortMode = 'default' | 'latency';
@@ -11,7 +17,11 @@ interface UseNodesViewModelParams {
   updateNodesInConfig: (nodes: ProxyNode[]) => void;
   updateSingleNodeInConfig: (node: ProxyNode) => void;
   requestBindPortForNode: (nodeName: string) => void;
-  pushToast: (kind: ToastItem['kind'], message: string) => void;
+  /** 删除单个节点（tauriBridge.deleteNode）后用返回的快照刷新全局状态 */
+  applySnapshot: (snapshot: AppSnapshot) => void;
+  /** 打开全局「导入节点」弹窗 */
+  openImport: () => void;
+  pushToast: PushToast;
 }
 
 /**
@@ -23,6 +33,7 @@ export function useNodesViewModel({
   updateNodesInConfig,
   updateSingleNodeInConfig,
   requestBindPortForNode,
+  openImport,
   pushToast,
 }: UseNodesViewModelParams) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -133,6 +144,7 @@ export function useNodesViewModel({
   }, [config.nodes.length, kernel.state, pushToast, updateNodesInConfig]);
 
   return {
+    openImport,
     totalCount: config.nodes.length,
     filteredNodes,
     availableProtocols,

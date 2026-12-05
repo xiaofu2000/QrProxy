@@ -14,7 +14,7 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 export type CloseBehavior = 'minimizeToTray' | 'quit';
 
 /** 左侧主导航标签 */
-export type NavTab = 'ports' | 'nodes' | 'subscriptions' | 'logs' | 'settings';
+export type NavTab = 'ports' | 'nodes' | 'logs' | 'settings';
 
 /** 链式代理允许的最大跳数（前置 -> 中转 -> 落地） */
 export const MAX_CHAIN_HOPS = 3;
@@ -172,12 +172,26 @@ export interface AppSnapshot {
   dataDir: string;
 }
 
+/** 轻提示上的可选操作按钮（如删除后的「撤销」） */
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 /** 轻提示消息 */
 export interface ToastItem {
   id: number;
   kind: 'success' | 'info' | 'warn' | 'error';
   message: string;
+  action?: ToastAction;
 }
+
+/** 全局轻提示触发函数签名（带 action 的提示会停留更久） */
+export type PushToast = (
+  kind: ToastItem['kind'],
+  message: string,
+  action?: ToastAction,
+) => void;
 
 /** 自动选最快模式的常用地区预设 */
 export const REGION_PRESETS = [

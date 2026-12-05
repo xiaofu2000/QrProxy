@@ -11,13 +11,6 @@ export interface NodeUsage {
 }
 
 /**
- * 链路中第 index 跳（共 count 跳）的角色简称（与端口页共用同一套称呼）
- */
-export function hopRoleLabel(index: number, count: number): string {
-  return getHopRole(index, count).short;
-}
-
-/**
  * 统计每个节点被哪些端口的哪一跳使用（仅固定模式的跳；自动选最快不绑定具体节点）
  */
 export function collectNodeUsages(ports: PortMapping[]): Map<string, NodeUsage[]> {
@@ -27,7 +20,7 @@ export function collectNodeUsages(ports: PortMapping[]): Map<string, NodeUsage[]
     hops.forEach((hop, i) => {
       if (hop.mode !== 'fixed' || !hop.nodeName) return;
       const list = map.get(hop.nodeName) ?? [];
-      list.push({ portId: p.id, port: p.port, role: hopRoleLabel(i, hops.length) });
+      list.push({ portId: p.id, port: p.port, role: getHopRole(i, hops.length).short });
       map.set(hop.nodeName, list);
     });
   }

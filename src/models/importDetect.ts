@@ -30,7 +30,7 @@ export interface ImportDetection {
 }
 
 /** 后端分享链接解析器支持的协议头（http/https 另需携带 `@` 才按代理链接解析） */
-export const SHARE_LINK_SCHEMES = [
+const SHARE_LINK_SCHEMES = [
   'vmess',
   'vless',
   'ss',

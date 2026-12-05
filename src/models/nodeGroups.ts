@@ -25,7 +25,7 @@ export const ORPHAN_GROUP_ID = '__orphan__';
 /**
  * 节点是否匹配搜索关键词（名称 / 地址 / 协议，忽略大小写）
  */
-export function nodeMatchesQuery(node: ProxyNode, query: string): boolean {
+function nodeMatchesQuery(node: ProxyNode, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
   return (
@@ -129,7 +129,7 @@ export function getSourceTraffic(sub: Subscription): SourceTraffic | null {
 }
 
 /**
- * 流量进度条颜色（沿用原订阅页阈值：>90% 红，>75% 橙，其余主题色）
+ * 流量进度条颜色（>90% 红，>75% 橙，其余主题色）
  */
 export function trafficBarColor(usedPct: number): string {
   if (usedPct > 90) return '#dc2626';

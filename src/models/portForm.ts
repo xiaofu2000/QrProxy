@@ -1,6 +1,7 @@
 import { getEffectiveHops } from './formatters';
 import {
   AUTO_REJECTED_HINT,
+  describeHopChoice,
   getHopRole,
   getUsedNodeNames,
   normalizeRegionFilter,
@@ -32,9 +33,9 @@ export interface PortEditorDraft {
 }
 
 /** 本地端口允许的最小值（避免需要管理员权限） */
-export const MIN_LOCAL_PORT = 1024;
+const MIN_LOCAL_PORT = 1024;
 /** 本地端口允许的最大值 */
-export const MAX_LOCAL_PORT = 65535;
+const MAX_LOCAL_PORT = 65535;
 
 /**
  * 新建端口的初始草稿：出口跳默认未选择节点，只有从节点页「用它建端口」进来时才预填
@@ -91,7 +92,7 @@ export function parsePortText(text: string): number | null {
 }
 
 /** 端口号无效时的统一提示 */
-export const INVALID_PORT_HINT = '端口号需为 1024 – 65535 的整数';
+const INVALID_PORT_HINT = '端口号需为 1024 – 65535 的整数';
 
 /** 端口输入框下方一行的检测结果 */
 export interface PortInputHint {
@@ -156,7 +157,7 @@ export function describeEditorHops(
         roleLong: role.long,
         isExit,
         missing: false,
-        label: `自动选最快 · ${regionLabel(hop.regionFilter)}`,
+        label: describeHopChoice(hop),
         sub: total > 0 ? `${total} 个候选节点，按延迟自动选择` : '该地区暂无候选节点',
       };
     }
@@ -267,7 +268,7 @@ export function getDraftProblems(
 /**
  * 规范化提交用的链路：只有第 1 跳可以是自动，其余一律固定；地区「全部」转为 null
  */
-export function normalizeHopsForSubmit(hops: ChainHop[]): ChainHop[] {
+function normalizeHopsForSubmit(hops: ChainHop[]): ChainHop[] {
   return hops.map((h, idx) => {
     const mode = idx === 0 ? h.mode : 'fixed';
     return {
@@ -279,20 +280,31 @@ export function normalizeHopsForSubmit(hops: ChainHop[]): ChainHop[] {
 }
 
 /**
+ * 提交数据中与链路相关的字段：规范化后的整条链路，以及取最后一跳作为出口的 mode / nodeName / regionFilter
+ */
+function buildChainFields(
+  hops: ChainHop[],
+): Pick<PortUpsertInput, 'mode' | 'nodeName' | 'regionFilter' | 'chainHops'> {
+  const chainHops = normalizeHopsForSubmit(hops);
+  const exit = chainHops[chainHops.length - 1];
+  return {
+    mode: exit.mode,
+    nodeName: exit.nodeName,
+    regionFilter: exit.regionFilter,
+    chainHops,
+  };
+}
+
+/**
  * 由表单草稿组装提交数据（调用前应先确认 getDraftProblems 为空）
  */
 export function buildUpsertInput(draft: PortEditorDraft): PortUpsertInput {
-  const chainHops = normalizeHopsForSubmit(draft.hops);
-  const exit = chainHops[chainHops.length - 1];
   return {
     id: draft.id ?? undefined,
     port: parsePortText(draft.portText) ?? Number(draft.portText),
     name: draft.name.trim(),
     enabled: draft.enabled,
-    mode: exit.mode,
-    nodeName: exit.nodeName,
-    regionFilter: exit.regionFilter,
-    chainHops,
+    ...buildChainFields(draft.hops),
     allowLan: draft.allowLan,
     authEnabled: draft.authEnabled,
     username: draft.authEnabled ? draft.username.trim() : null,
@@ -311,17 +323,12 @@ export function mappingToUpsertInput(
   hops: ChainHop[] = getEffectiveHops(mapping),
   keepId = true,
 ): PortUpsertInput {
-  const chainHops = normalizeHopsForSubmit(hops);
-  const exit = chainHops[chainHops.length - 1];
   return {
     id: keepId ? mapping.id : undefined,
     port: mapping.port,
     name: mapping.name,
     enabled: mapping.enabled,
-    mode: exit.mode,
-    nodeName: exit.nodeName,
-    regionFilter: exit.regionFilter,
-    chainHops,
+    ...buildChainFields(hops),
     allowLan: mapping.allowLan,
     authEnabled: mapping.authEnabled,
     username: mapping.username,

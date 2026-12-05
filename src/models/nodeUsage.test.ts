@@ -3,7 +3,6 @@ import {
   collectNodeUsages,
   findAffectedPorts,
   formatAffectedPort,
-  hopRoleLabel,
 } from './nodeUsage';
 import type { ChainHop, PortMapping } from './types';
 
@@ -35,17 +34,6 @@ const PORTS: PortMapping[] = [
   // 三跳：前置 自动 → 中转 C → 落地 D，且端口已停用
   port({ id: 'p4', port: 8891, enabled: false, name: '  ', chainHops: [auto('香港'), fixed('C'), fixed('D')] }),
 ];
-
-describe('hopRoleLabel', () => {
-  it('单跳为出口，多跳为前置 / 中转 / 落地', () => {
-    expect(hopRoleLabel(0, 1)).toBe('出口');
-    expect(hopRoleLabel(0, 2)).toBe('前置');
-    expect(hopRoleLabel(1, 2)).toBe('落地');
-    expect(hopRoleLabel(0, 3)).toBe('前置');
-    expect(hopRoleLabel(1, 3)).toBe('中转');
-    expect(hopRoleLabel(2, 3)).toBe('落地');
-  });
-});
 
 describe('collectNodeUsages', () => {
   it('按节点汇总被哪些端口的哪一跳使用', () => {

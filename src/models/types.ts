@@ -58,7 +58,7 @@ export interface PortUpsertInput {
   password: string | null;
 }
 
-/** 落地卡片快捷导入住宅 IP / 节点后的返回结构 */
+/** 「导入节点」弹窗快捷导入住宅 IP / 落地代理后的返回结构 */
 export interface QuickImportResult {
   snapshot: AppSnapshot;
   nodeName: string;

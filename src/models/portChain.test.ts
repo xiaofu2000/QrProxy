@@ -31,6 +31,7 @@ describe('portChain 链路编辑', () => {
     expect(getHopRole(0, 1)).toEqual({ short: '出口', long: '出口节点' });
     expect(getHopRole(0, 2)).toEqual({ short: '前置', long: '前置中转' });
     expect(getHopRole(1, 2)).toEqual({ short: '落地', long: '落地出口' });
+    expect(getHopRole(0, 3)).toEqual({ short: '前置', long: '前置中转' });
     expect(getHopRole(1, 3)).toEqual({ short: '中转', long: '二级中转' });
     expect(getHopRole(2, 3)).toEqual({ short: '落地', long: '落地出口' });
   });

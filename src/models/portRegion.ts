@@ -1,3 +1,4 @@
+import { normalizeRegionFilter } from './portChain';
 import type { ProxyNode } from './types';
 
 /**
@@ -67,8 +68,8 @@ export function matchRegionFilter(
   nodeName: string,
   regionFilter: string | null | undefined,
 ): boolean {
-  const filter = regionFilter?.trim() ?? '';
-  if (!filter || filter === '全部') return true;
+  const filter = normalizeRegionFilter(regionFilter);
+  if (filter === null) return true;
 
   const keywords = REGION_KEYWORDS[filter];
   if (keywords) {

@@ -306,7 +306,8 @@ pub fn generate_runtime_yaml(
 ///    节点故障即断开绝不偷偷换出口，同时支持通过 REST API 热切换节点；
 /// 4. 自动选最快模式使用 `url-test` 策略组，按地区筛选候选节点并自动选择最低延迟节点；
 /// 5. 端口内完全不分流，进入该端口的所有流量直接绑定出口策略组；
-/// 6. 绑定物理出站网卡时，自动启用走该网卡的加密 DoH 解析节点域名，且不对目标流量使用国内 DNS；
+/// 6. 始终启用内核内置加密 DoH（不监听本地 DNS 端口，且不对目标兜底使用国内 DNS）；
+///    绑定物理出站网卡时为所有 DNS 服务器追加 `#<网卡名>` 强制走该网卡直出，未绑定或回退时仍保留加密 DoH 兜底；
 ///    WireGuard 节点强制开启 `remote-dns-resolve` 走隧道内部解析，防止 L3 节点本地 DNS 泄漏。
 pub fn generate_runtime_yaml_with_detected_interface(
     config: &AppConfig,
@@ -336,11 +337,10 @@ pub fn generate_runtime_yaml_with_detected_interface(
     );
     let outbound_interface = resolved_outbound_interface.as_deref();
 
-    // 若指定了物理出站网卡（如 en0），同步启用绑定该网卡的内置 DNS 解析节点域名，
-    // 避免系统 DNS 被其他全局 VPN（如小火箭 TUN）劫持返回 FakeIP 导致直出断流
-    if let Some(iface) = outbound_interface {
-        root.insert(y_str("dns"), build_interface_dns_config(iface));
-    }
+    // 始终启用内核内置加密 DNS（不监听本地端口）：
+    // - 绑定物理出站网卡时附带 `#<网卡名>`，绕开本机其他全局 VPN 的 FakeIP 劫持；
+    // - 跟随系统路由或自动探测回退时仍保留纯 IP 加密 DoH 兜底，避免裸退回系统明文 DNS 泄漏
+    root.insert(y_str("dns"), build_dns_config(outbound_interface));
 
     // 1. 转换全部基础代理节点（若设置了物理出站网卡 en0，仅绑定在基础直出节点上）
     let mut proxies_seq: Vec<YamlValue> = Vec::with_capacity(config.nodes.len());
@@ -357,12 +357,15 @@ pub fn generate_runtime_yaml_with_detected_interface(
             );
             // 按全局设置显式控制节点 UDP 转发（默认关闭）
             obj.insert("udp".to_string(), serde_json::Value::Bool(enable_udp));
-            // 若指定了物理出站网卡（如 en0），绑定到节点出站以绕开本机其他全局 VPN
+            // 若指定了物理出站网卡（如 en0），绑定到节点出站以绕开本机其他全局 VPN；
+            // 若跟随系统路由，移除订阅原始内容中可能自带的 interface-name 防止误绑无效网卡
             if let Some(iface) = outbound_interface {
                 obj.insert(
                     "interface-name".to_string(),
                     serde_json::Value::String(iface.to_string()),
                 );
+            } else {
+                obj.remove("interface-name");
             }
             // WireGuard 为三层 IP 隧道，强制开启隧道内远程 DNS 解析，避免目标域名在本地泄漏
             harden_wireguard_dns(obj);
@@ -669,28 +672,41 @@ fn harden_wireguard_dns(obj: &mut serde_json::Map<String, serde_json::Value>) {
     }
 }
 
-/// 为指定物理网卡生成内置 DNS 配置（仅用于内核内部解析域名，不监听本地 DNS 端口）
+/// 为内核生成内置加密 DNS 配置（仅用于内核内部解析域名，绝不监听本地 DNS 端口）
 ///
 /// 职责隔离：
-/// - `proxy-server-nameserver`（仅解析代理服务器自身域名）：采用国内+海外纯 IP 加密 DoH 走物理网卡，
-///   既绕开本机其他 VPN 的 FakeIP 劫持，也避免明文 UDP 53 投毒，确保节点在国内外均可顺利建连；
+/// - `default-nameserver`：引导解析器；
+/// - `proxy-server-nameserver`（仅解析代理服务器自身域名）：采用国内+海外纯 IP 加密 DoH，
+///   既避免明文 UDP 53 投毒，又确保节点在国内外均可顺利建连；
 /// - `nameserver`（常规兜底解析）：仅使用海外纯 IP 加密 DoH，绝不放国内 DNS，防止目标域名走国内解析泄漏。
-fn build_interface_dns_config(iface: &str) -> YamlValue {
-    let encoded_iface = utf8_percent_encode(iface, DNS_FRAGMENT_ENCODE_SET).to_string();
+///
+/// 若指定了物理出站网卡，则为全部 DNS 服务器追加 `#<网卡名>` 强制走该物理网卡直出以绕开其他 VPN 的 FakeIP 劫持；
+/// 未绑定网卡（跟随系统路由或自动探测回退）时不附加网卡后缀，仍保持加密 DoH 与海外兜底。
+fn build_dns_config(outbound_interface: Option<&str>) -> YamlValue {
+    let iface_suffix = outbound_interface
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|iface| {
+            let encoded = utf8_percent_encode(iface, DNS_FRAGMENT_ENCODE_SET).to_string();
+            format!("#{}", encoded)
+        })
+        .unwrap_or_default();
+
+    let with_suffix = |base: &str| y_str(&format!("{}{}", base, iface_suffix));
 
     let default_servers = vec![
-        y_str(&format!("223.5.5.5#{}", encoded_iface)),
-        y_str(&format!("119.29.29.29#{}", encoded_iface)),
-        y_str(&format!("1.1.1.1#{}", encoded_iface)),
+        with_suffix("223.5.5.5"),
+        with_suffix("119.29.29.29"),
+        with_suffix("1.1.1.1"),
     ];
     let proxy_server_doh = vec![
-        y_str(&format!("https://223.5.5.5/dns-query#{}", encoded_iface)),
-        y_str(&format!("https://1.12.12.12/dns-query#{}", encoded_iface)),
-        y_str(&format!("https://1.1.1.1/dns-query#{}", encoded_iface)),
+        with_suffix("https://223.5.5.5/dns-query"),
+        with_suffix("https://1.12.12.12/dns-query"),
+        with_suffix("https://1.1.1.1/dns-query"),
     ];
     let global_doh = vec![
-        y_str(&format!("https://1.1.1.1/dns-query#{}", encoded_iface)),
-        y_str(&format!("https://8.8.8.8/dns-query#{}", encoded_iface)),
+        with_suffix("https://1.1.1.1/dns-query"),
+        with_suffix("https://8.8.8.8/dns-query"),
     ];
 
     let mut dns = Mapping::new();
@@ -763,7 +779,7 @@ mod tests {
             settings.outbound_interface.as_deref(),
             Some(OUTBOUND_INTERFACE_AUTO)
         );
-        // 先验证显式跟随系统路由时不写 dns 与 interface-name
+        // 先验证显式跟随系统路由时不写 interface-name，但依然启用无网卡后缀的内置加密 DoH 兜底
         settings.outbound_interface = None;
 
         let cfg = AppConfig {
@@ -830,8 +846,63 @@ mod tests {
         assert!(gen.yaml.contains("udp: false"));
         assert!(!gen.yaml.contains("udp: true"));
 
-        // 验证未指定物理出站网卡时不生成 dns 段
-        assert!(!gen.yaml.contains("\ndns:"));
+        // 验证未指定物理出站网卡时仍保留内置加密 DoH 兜底（无 #网卡 后缀、不监听本地端口、兜底不含国内 DNS）
+        assert!(!gen.yaml.contains("interface-name:"));
+        let parsed_no_iface: YamlValue = serde_yaml::from_str(&gen.yaml).unwrap();
+        assert_eq!(parsed_no_iface["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(parsed_no_iface["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(
+            parsed_no_iface["dns"]["enhanced-mode"].as_str(),
+            Some("redir-host")
+        );
+        assert!(parsed_no_iface["dns"].get("listen").is_none());
+        let no_iface_proxy_ns = parsed_no_iface["dns"]["proxy-server-nameserver"]
+            .as_sequence()
+            .expect("未绑定网卡时也应生成 proxy-server-nameserver");
+        assert!(no_iface_proxy_ns
+            .iter()
+            .any(|v| v.as_str() == Some("https://223.5.5.5/dns-query")));
+        assert!(no_iface_proxy_ns
+            .iter()
+            .all(|v| !v.as_str().unwrap_or("").contains('#')));
+        let no_iface_general_ns = parsed_no_iface["dns"]["nameserver"]
+            .as_sequence()
+            .expect("未绑定网卡时也应生成 nameserver");
+        assert!(no_iface_general_ns
+            .iter()
+            .all(|v| !v.as_str().unwrap_or("").contains("223.5.5.5")
+                && !v.as_str().unwrap_or("").contains("1.12.12.12")
+                && !v.as_str().unwrap_or("").contains('#')));
+        assert!(no_iface_general_ns
+            .iter()
+            .any(|v| v.as_str() == Some("https://1.1.1.1/dns-query")));
+
+        // 验证 auto 模式未探测到物理网卡回退跟随系统路由时，同样保留内置加密 DoH 兜底并移除脏 interface-name
+        let mut cfg_auto_fallback = cfg.clone();
+        cfg_auto_fallback.settings.outbound_interface = Some(OUTBOUND_INTERFACE_AUTO.into());
+        if let Some(obj) = cfg_auto_fallback.nodes[0].raw_config.as_object_mut() {
+            obj.insert(
+                "interface-name".to_string(),
+                serde_json::Value::String("stale0".to_string()),
+            );
+        }
+        let gen_fallback = generate_runtime_yaml_with_detected_interface(
+            &cfg_auto_fallback,
+            "127.0.0.1:19999",
+            "abc",
+            None,
+        )
+        .unwrap();
+        assert!(gen_fallback.resolved_outbound_interface.is_none());
+        assert!(!gen_fallback.warnings.is_empty());
+        assert!(!gen_fallback.yaml.contains("stale0"));
+        let parsed_fallback: YamlValue = serde_yaml::from_str(&gen_fallback.yaml).unwrap();
+        assert_eq!(parsed_fallback["dns"]["enable"].as_bool(), Some(true));
+        assert!(parsed_fallback["dns"]["nameserver"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("https://1.1.1.1/dns-query")));
 
         // 验证默认 auto 模式能自动解析为探测到的物理网卡 en0
         let mut cfg_auto = cfg.clone();

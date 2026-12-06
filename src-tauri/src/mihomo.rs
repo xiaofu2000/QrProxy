@@ -542,6 +542,15 @@ impl MihomoManager {
         // 如果内核尚未运行或该端口此前未进入活跃列表，则走热重载
         if !is_running || !port_is_active {
             let _ = self.reload_config(config).await?;
+            let closed = self.close_port_connections(&[port]).await;
+            if closed > 0 {
+                self.push_log(
+                    "info",
+                    "app",
+                    format!("端口 {} 已断开 {} 条旧长连接，防止串 IP", port, closed),
+                )
+                .await;
+            }
             return Ok(());
         }
 
@@ -575,6 +584,15 @@ impl MihomoManager {
             )
             .await;
             let _ = self.reload_config(config).await?;
+            let closed = self.close_port_connections(&[port]).await;
+            if closed > 0 {
+                self.push_log(
+                    "info",
+                    "app",
+                    format!("端口 {} 已断开 {} 条旧长连接，防止串 IP", port, closed),
+                )
+                .await;
+            }
             return Ok(());
         }
 
@@ -583,6 +601,9 @@ impl MihomoManager {
             let mut guard = self.runtime.lock().await;
             guard.chain_delays.remove(&port);
         }
+
+        // 精准断开该端口上已建立的旧长连接（不影响其他端口），防止浏览器复用旧节点的 HTTP/2 或 WebSocket 连接串 IP
+        let closed = self.close_port_connections(&[port]).await;
 
         // 同步持久化磁盘上的 runtime.yaml（不触发内核重载），保证下次重启一致
         let detected_physical = detect_default_physical_interface();
@@ -595,14 +616,123 @@ impl MihomoManager {
             let _ = self.storage.save_runtime_yaml(&generated.yaml);
         }
 
-        self.push_log(
-            "info",
-            "app",
-            format!("端口 {} 已即时热切换至节点「{}」", port, target_node),
-        )
-        .await;
+        let log_msg = if closed > 0 {
+            format!(
+                "端口 {} 已即时热切换至节点「{}」，并断开 {} 条旧长连接防止串 IP",
+                port, target_node, closed
+            )
+        } else {
+            format!("端口 {} 已即时热切换至节点「{}」", port, target_node)
+        };
+        self.push_log("info", "app", log_msg).await;
 
         Ok(())
+    }
+
+    /// 精准断开指定本地端口上的活跃长连接（仅影响目标端口，不中断其他端口业务）
+    ///
+    /// 返回成功关闭的连接数量；若内核未运行或查询失败则返回 0（不阻断主流程）。
+    pub async fn close_port_connections(&self, ports: &[u16]) -> usize {
+        if ports.is_empty() {
+            return 0;
+        }
+
+        let (is_running, ctrl_addr, secret) = {
+            let guard = self.runtime.lock().await;
+            (
+                guard.status.state == KernelState::Running,
+                guard.controller_addr.clone(),
+                guard.secret.clone(),
+            )
+        };
+        if !is_running {
+            return 0;
+        }
+        let (Some(ctrl_addr), Some(secret)) = (ctrl_addr, secret) else {
+            return 0;
+        };
+
+        let conns_resp = match self
+            .http_client
+            .get(format!("http://{}/connections", ctrl_addr))
+            .bearer_auth(&secret)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                self.push_log(
+                    "warn",
+                    "app",
+                    format!("查询活跃连接以清理旧连接失败（HTTP {}）", resp.status()),
+                )
+                .await;
+                return 0;
+            }
+            Err(err) => {
+                self.push_log(
+                    "warn",
+                    "app",
+                    format!("查询活跃连接以清理旧连接失败：{}", err),
+                )
+                .await;
+                return 0;
+            }
+        };
+
+        let conns_json: JsonValue = match conns_resp.json().await {
+            Ok(val) => val,
+            Err(_) => return 0,
+        };
+
+        let target_ids = extract_connection_ids_for_ports(&conns_json, ports);
+        if target_ids.is_empty() {
+            return 0;
+        }
+
+        let sem = Arc::new(Semaphore::new(16));
+        let mut handles = Vec::with_capacity(target_ids.len());
+        for conn_id in target_ids.clone() {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                continue;
+            };
+            let client = self.http_client.clone();
+            let ctrl = ctrl_addr.clone();
+            let sec = secret.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let encoded_id = utf8_percent_encode(&conn_id, PATH_SEGMENT_SET).to_string();
+                let url = format!("http://{}/connections/{}", ctrl, encoded_id);
+                match client
+                    .delete(&url)
+                    .bearer_auth(&sec)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp.status().is_success(),
+                    Err(_) => false,
+                }
+            }));
+        }
+
+        let mut closed = 0usize;
+        for handle in handles {
+            if matches!(handle.await, Ok(true)) {
+                closed += 1;
+            }
+        }
+
+        // 同步从速率采样器移除已清理连接，避免下次采样出现瞬时抖动
+        {
+            let mut guard = self.runtime.lock().await;
+            for id in &target_ids {
+                guard.sampler.prev_bytes.remove(id);
+            }
+        }
+
+        closed
     }
 
     /// 缓存某个链式端口的端到端延迟测速结果
@@ -1095,5 +1225,128 @@ fn parse_mihomo_log_level(line: &str, fallback: &'static str) -> &'static str {
         "info"
     } else {
         fallback
+    }
+}
+
+/// 从 mihomo `/connections` 返回体中筛选属于指定监听端口集合的活跃连接 ID
+///
+/// 优先按 `metadata.inboundName`（`port-<端口>`）精确匹配，确保绝不误伤其他端口；
+/// 当 `inboundName` 缺失或为空时，兜底读取 `metadata.inboundPort`（兼容字符串与数字格式）。
+pub fn extract_connection_ids_for_ports(conns_json: &JsonValue, ports: &[u16]) -> Vec<String> {
+    if ports.is_empty() {
+        return Vec::new();
+    }
+
+    let target_inbounds: HashSet<String> = ports.iter().map(|&p| listener_name_for_port(p)).collect();
+    let target_ports: HashSet<u16> = ports.iter().copied().collect();
+
+    let Some(conns) = conns_json.get("connections").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut matched: Vec<String> = Vec::new();
+
+    for conn in conns {
+        let Some(id) = conn
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let Some(meta) = conn.get("metadata") else {
+            continue;
+        };
+
+        let inbound_name = meta
+            .get("inboundName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_match = if let Some(name) = inbound_name {
+            target_inbounds.contains(name)
+        } else {
+            extract_metadata_inbound_port(meta)
+                .map(|p| target_ports.contains(&p))
+                .unwrap_or(false)
+        };
+
+        if is_match && seen.insert(id.to_string()) {
+            matched.push(id.to_string());
+        }
+    }
+
+    matched
+}
+
+/// 从连接 metadata 中提取 `inboundPort`（兼容字符串 `"8888"` 与数字 `8888`）
+fn extract_metadata_inbound_port(meta: &JsonValue) -> Option<u16> {
+    let val = meta.get("inboundPort")?;
+    if let Some(s) = val.as_str() {
+        s.trim().parse::<u16>().ok()
+    } else if let Some(n) = val.as_u64() {
+        u16::try_from(n).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_connection_ids_for_ports_filters_precisely() {
+        let snapshot = json!({
+            "connections": [
+                {
+                    "id": "conn-8888-a",
+                    "metadata": { "inboundName": "port-8888", "inboundPort": "8888" }
+                },
+                {
+                    "id": "conn-9000-keep",
+                    "metadata": { "inboundName": "port-9000", "inboundPort": "9000" }
+                },
+                {
+                    "id": "conn-8888-b",
+                    "metadata": { "inboundName": "port-8888", "inboundPort": 8888 }
+                },
+                // 缺少 inboundName 时兜底按 inboundPort（字符串与数字）匹配
+                {
+                    "id": "conn-8889-str",
+                    "metadata": { "inboundName": "", "inboundPort": "8889" }
+                },
+                {
+                    "id": "conn-8889-num",
+                    "metadata": { "inboundPort": 8889 }
+                },
+                // 重复 ID 自动去重
+                {
+                    "id": "conn-8888-a",
+                    "metadata": { "inboundName": "port-8888", "inboundPort": "8888" }
+                },
+                // 即使 inboundPort 偶合，只要 inboundName 属于其他端口绝不误杀
+                {
+                    "id": "conn-other-name",
+                    "metadata": { "inboundName": "port-7777", "inboundPort": "8888" }
+                }
+            ]
+        });
+
+        let ids_single = extract_connection_ids_for_ports(&snapshot, &[8888]);
+        assert_eq!(ids_single, vec!["conn-8888-a", "conn-8888-b"]);
+
+        let ids_multi = extract_connection_ids_for_ports(&snapshot, &[8888, 8889]);
+        assert_eq!(
+            ids_multi,
+            vec!["conn-8888-a", "conn-8888-b", "conn-8889-str", "conn-8889-num"]
+        );
+
+        assert!(extract_connection_ids_for_ports(&snapshot, &[9999]).is_empty());
+        assert!(extract_connection_ids_for_ports(&snapshot, &[]).is_empty());
     }
 }

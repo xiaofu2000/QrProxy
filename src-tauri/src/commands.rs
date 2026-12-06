@@ -131,6 +131,14 @@ pub async fn upsert_port(
     };
     set_chain_hops(&mut mapping, normalized_hops);
 
+    let previous_mapping = if is_edit {
+        config.ports.iter().find(|p| p.id == mapping.id).cloned()
+    } else {
+        None
+    };
+    let ports_to_reset =
+        ports_requiring_connection_reset_on_upsert(previous_mapping.as_ref(), &mapping);
+
     if is_edit {
         if let Some(slot) = config.ports.iter_mut().find(|p| p.id == mapping.id) {
             *slot = mapping.clone();
@@ -167,6 +175,7 @@ pub async fn upsert_port(
         .await;
 
     sync_kernel_after_config_change(&state, &snapshot_cfg, mapping.enabled).await?;
+    close_ports_and_log(&state, &ports_to_reset, "变更端口配置").await;
     build_snapshot(&state).await
 }
 
@@ -220,6 +229,9 @@ pub async fn toggle_port(
         .await;
 
     sync_kernel_after_config_change(&state, &snapshot_cfg, enabled).await?;
+    if !enabled {
+        close_ports_and_log(&state, &[target_port], "停用端口").await;
+    }
     build_snapshot(&state).await
 }
 
@@ -283,6 +295,8 @@ pub async fn switch_port_hop(
                 .await?;
         } else {
             sync_kernel_after_config_change(&state, &snapshot_cfg, true).await?;
+            // 切换链式第 2/3 跳落地节点或由自动切为固定模式后，定向断开该端口旧长连接防串 IP
+            close_ports_and_log(&state, &[port_num], "切换出口链路").await;
         }
     }
 
@@ -446,6 +460,9 @@ pub async fn delete_port(
         .await;
 
     sync_kernel_after_config_change(&state, &snapshot_cfg, false).await?;
+    if removed.enabled {
+        close_ports_and_log(&state, &[removed.port], "删除端口").await;
+    }
 
     build_snapshot(&state).await
 }
@@ -532,8 +549,16 @@ pub async fn refresh_subscription(
     match fetch_subscription(&sub_url, &subscription_id).await {
         Ok(fetched) => {
             let new_count = fetched.nodes.len();
-            let snapshot_cfg = {
+            let (affected_ports, snapshot_cfg) = {
                 let mut config = state.config.lock().await;
+
+                // 记录刷新前的节点原始配置与延迟，用于识别节点变更后需清理旧连接的已启用端口
+                let old_nodes_snapshot: HashMap<String, serde_json::Value> = config
+                    .nodes
+                    .iter()
+                    .filter(|n| n.subscription_id == subscription_id)
+                    .map(|n| (n.name.clone(), n.raw_config.clone()))
+                    .collect();
 
                 // 保留已有节点的延迟缓存，避免刷新后延迟全部清空
                 let old_delays: HashMap<String, (Option<u32>, DelayStatus)> = config
@@ -555,6 +580,12 @@ pub async fn refresh_subscription(
                 config.nodes.extend(incoming);
                 deduplicate_nodes(&mut config.nodes);
 
+                let affected = collect_ports_affected_by_subscription_refresh(
+                    &config,
+                    &subscription_id,
+                    &old_nodes_snapshot,
+                );
+
                 if let Some(sub) = config
                     .subscriptions
                     .iter_mut()
@@ -569,7 +600,7 @@ pub async fn refresh_subscription(
                 }
 
                 state.storage.save_config(&config)?;
-                config.clone()
+                (affected, config.clone())
             };
 
             state
@@ -582,6 +613,7 @@ pub async fn refresh_subscription(
                 .await;
 
             let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
+            close_ports_and_log(&state, &affected_ports, "刷新订阅更新节点").await;
 
             build_snapshot(&state).await
         }
@@ -664,7 +696,7 @@ pub async fn delete_subscription(
     state: State<'_, AppState>,
     subscription_id: String,
 ) -> Result<AppSnapshot, String> {
-    let (removed_name, snapshot_cfg) = {
+    let (removed_name, disabled_ports, snapshot_cfg) = {
         let mut config = state.config.lock().await;
         let sub_name = config
             .subscriptions
@@ -676,10 +708,10 @@ pub async fn delete_subscription(
         config.subscriptions.retain(|s| s.id != subscription_id);
         config.nodes.retain(|n| n.subscription_id != subscription_id);
 
-        disable_ports_with_invalid_hops(&mut config);
+        let disabled_ports = disable_ports_with_invalid_hops(&mut config);
 
         state.storage.save_config(&config)?;
-        (sub_name, config.clone())
+        (sub_name, disabled_ports, config.clone())
     };
 
     state
@@ -688,6 +720,7 @@ pub async fn delete_subscription(
         .await;
 
     let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
+    close_ports_and_log(&state, &disabled_ports, "删除订阅停用端口").await;
 
     build_snapshot(&state).await
 }
@@ -698,17 +731,18 @@ pub async fn delete_node(
     state: State<'_, AppState>,
     node_name: String,
 ) -> Result<AppSnapshot, String> {
-    let (disabled_count, snapshot_cfg) = {
+    let (disabled_ports, snapshot_cfg) = {
         let mut config = state.config.lock().await;
         let disabled = remove_node_from_config(&mut config, &node_name)?;
         state.storage.save_config(&config)?;
         (disabled, config.clone())
     };
 
-    let message = if disabled_count > 0 {
+    let message = if !disabled_ports.is_empty() {
         format!(
             "已删除节点「{}」，并停用了 {} 个依赖该节点的端口",
-            node_name, disabled_count
+            node_name,
+            disabled_ports.len()
         )
     } else {
         format!("已删除节点「{}」", node_name)
@@ -716,6 +750,7 @@ pub async fn delete_node(
     state.mihomo.push_log("info", "app", message).await;
 
     let _ = sync_kernel_after_config_change(&state, &snapshot_cfg, false).await;
+    close_ports_and_log(&state, &disabled_ports, "删除节点停用端口").await;
 
     build_snapshot(&state).await
 }
@@ -982,11 +1017,116 @@ fn trim_to_option(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 辅助：定向断开受影响端口的旧长连接，并在实际断开连接时记录中文日志
+async fn close_ports_and_log(state: &AppState, ports: &[u16], reason: &str) {
+    if ports.is_empty() {
+        return;
+    }
+    let closed = state.mihomo.close_port_connections(ports).await;
+    if closed > 0 {
+        let port_list = ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        state
+            .mihomo
+            .push_log(
+                "info",
+                "app",
+                format!(
+                    "端口 {} 因{}已断开 {} 条旧长连接，防止串 IP",
+                    port_list, reason, closed
+                ),
+            )
+            .await;
+    }
+}
+
+/// 辅助：计算编辑端口映射后需要清理旧长连接的端口号列表
+///
+/// 仅当原端口处于启用状态，且端口号、启停状态、出口链路或访问控制发生变化时清理旧端口连接；
+/// 仅修改备注名不会打断正在运行的连接。
+fn ports_requiring_connection_reset_on_upsert(
+    previous: Option<&PortMapping>,
+    next: &PortMapping,
+) -> Vec<u16> {
+    let Some(prev) = previous else {
+        return Vec::new();
+    };
+    if !prev.enabled {
+        return Vec::new();
+    }
+
+    let changed = prev.port != next.port
+        || !next.enabled
+        || prev.effective_hops() != next.effective_hops()
+        || prev.allow_lan != next.allow_lan
+        || prev.auth_enabled != next.auth_enabled
+        || prev.username != next.username
+        || prev.password != next.password;
+
+    if changed {
+        vec![prev.port]
+    } else {
+        Vec::new()
+    }
+}
+
+/// 辅助：计算刷新订阅后需要清理旧长连接的已启用端口列表
+///
+/// 当该订阅下的某个节点被移除、或节点原始连接配置（服务器/端口/密码等）发生变化时，
+/// 任何引用该节点（或处于自动选最快模式）的已启用端口都应清理残留长连接。
+fn collect_ports_affected_by_subscription_refresh(
+    config: &AppConfig,
+    subscription_id: &str,
+    old_sub_nodes: &HashMap<String, serde_json::Value>,
+) -> Vec<u16> {
+    let new_sub_nodes: HashMap<&str, &serde_json::Value> = config
+        .nodes
+        .iter()
+        .filter(|n| n.subscription_id == subscription_id)
+        .map(|n| (n.name.as_str(), &n.raw_config))
+        .collect();
+
+    let mut changed_or_removed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (name, old_raw) in old_sub_nodes {
+        match new_sub_nodes.get(name.as_str()) {
+            Some(new_raw) if *new_raw == old_raw => {}
+            _ => {
+                changed_or_removed.insert(name.as_str());
+            }
+        }
+    }
+
+    let sub_has_any_change = !changed_or_removed.is_empty() || new_sub_nodes.len() != old_sub_nodes.len();
+    if !sub_has_any_change {
+        return Vec::new();
+    }
+
+    config
+        .ports
+        .iter()
+        .filter(|p| p.enabled)
+        .filter(|p| {
+            p.effective_hops().iter().any(|hop| match hop.mode {
+                PortMode::Fixed => hop
+                    .node_name
+                    .as_deref()
+                    .map(|name| changed_or_removed.contains(name))
+                    .unwrap_or(false),
+                PortMode::AutoFastest => true,
+            })
+        })
+        .map(|p| p.port)
+        .collect()
+}
+
 /// 辅助：从配置中移除单个节点，同步所属来源的节点数并停用依赖该节点的端口
 ///
 /// 非远程来源（手动导入组 / 快捷导入组）删空后连同来源条目一起移除；远程订阅删空也保留条目。
-/// 端口中引用的节点名保持不变，便于前端提示「节点已移除」并引导重选。返回被停用的端口数量。
-fn remove_node_from_config(config: &mut AppConfig, node_name: &str) -> Result<usize, String> {
+/// 端口中引用的节点名保持不变，便于前端提示「节点已移除」并引导重选。返回本次被停用的端口号列表。
+fn remove_node_from_config(config: &mut AppConfig, node_name: &str) -> Result<Vec<u16>, String> {
     let idx = config
         .nodes
         .iter()
@@ -1014,19 +1154,19 @@ fn remove_node_from_config(config: &mut AppConfig, node_name: &str) -> Result<us
 
 /// 辅助：若任意启用端口（含链式代理任一跳）依赖的节点已被删除，自动停用避免内核重载报错
 ///
-/// 返回本次被停用的端口数量。
-fn disable_ports_with_invalid_hops(config: &mut AppConfig) -> usize {
-    let mut disabled = 0usize;
+/// 返回本次被停用的端口号列表。
+fn disable_ports_with_invalid_hops(config: &mut AppConfig) -> Vec<u16> {
+    let mut disabled_ports = Vec::new();
     for port in &mut config.ports {
         if port.enabled {
             let hops = port.effective_hops();
             if validate_chain_hops(&hops, &config.nodes).is_err() {
                 port.enabled = false;
-                disabled += 1;
+                disabled_ports.push(port.port);
             }
         }
     }
-    disabled
+    disabled_ports
 }
 
 /// 辅助：从订阅 URL 推导默认展示名称
@@ -1184,7 +1324,7 @@ mod tests {
 
         let disabled = remove_node_from_config(&mut cfg, "手动 A").unwrap();
 
-        assert_eq!(disabled, 1);
+        assert_eq!(disabled, vec![8001]);
         let p1 = find_port(&cfg, "p1");
         assert!(!p1.enabled);
         // 端口中引用的节点名保持不变，供前端提示重选
@@ -1214,7 +1354,7 @@ mod tests {
 
         let disabled = remove_node_from_config(&mut cfg, "手动 A").unwrap();
 
-        assert_eq!(disabled, 2);
+        assert_eq!(disabled, vec![8001, 8002]);
         let relay = find_port(&cfg, "relay");
         assert!(!relay.enabled);
         assert_eq!(relay.chain_hops[0].node_name.as_deref(), Some("手动 A"));
@@ -1241,7 +1381,7 @@ mod tests {
 
         let disabled = remove_node_from_config(&mut cfg, "手动 A").unwrap();
 
-        assert_eq!(disabled, 0);
+        assert!(disabled.is_empty());
         assert!(find_port(&cfg, "single").enabled);
         assert!(find_port(&cfg, "chain").enabled);
         assert!(!find_port(&cfg, "off-dep").enabled);
@@ -1263,5 +1403,72 @@ mod tests {
         assert_eq!(cfg.nodes.len(), 4);
         assert_eq!(cfg.subscriptions.len(), 3);
         assert!(find_port(&cfg, "p1").enabled);
+    }
+
+    #[test]
+    fn test_ports_requiring_connection_reset_on_upsert() {
+        let base = port("p1", 8888, true, vec![fixed_hop("手动 A")]);
+
+        // 新建端口或原本停用的端口无需清理旧连接
+        assert!(ports_requiring_connection_reset_on_upsert(None, &base).is_empty());
+        let disabled_base = port("p1", 8888, false, vec![fixed_hop("手动 A")]);
+        assert!(ports_requiring_connection_reset_on_upsert(Some(&disabled_base), &base).is_empty());
+
+        // 仅修改备注名不应打断现有连接
+        let mut renamed = base.clone();
+        renamed.name = "新备注".to_string();
+        assert!(ports_requiring_connection_reset_on_upsert(Some(&base), &renamed).is_empty());
+
+        // 变更出口节点、停用、修改端口号或修改鉴权，均须清理原端口旧连接
+        let changed_hop = port("p1", 8888, true, vec![fixed_hop("手动 B")]);
+        assert_eq!(
+            ports_requiring_connection_reset_on_upsert(Some(&base), &changed_hop),
+            vec![8888]
+        );
+
+        let mut changed_port = base.clone();
+        changed_port.port = 8889;
+        assert_eq!(
+            ports_requiring_connection_reset_on_upsert(Some(&base), &changed_port),
+            vec![8888]
+        );
+
+        let mut turned_off = base.clone();
+        turned_off.enabled = false;
+        assert_eq!(
+            ports_requiring_connection_reset_on_upsert(Some(&base), &turned_off),
+            vec![8888]
+        );
+    }
+
+    #[test]
+    fn test_collect_ports_affected_by_subscription_refresh() {
+        let mut cfg = sample_config();
+        cfg.ports = vec![
+            port("p-sub", 8888, true, vec![fixed_hop("机场 香港 01")]),
+            port("p-local", 8889, true, vec![fixed_hop("手动 A")]),
+            port("p-off", 8890, false, vec![fixed_hop("机场 香港 01")]),
+        ];
+
+        let old_nodes: HashMap<String, serde_json::Value> = cfg
+            .nodes
+            .iter()
+            .filter(|n| n.subscription_id == REMOTE_SUB)
+            .map(|n| (n.name.clone(), n.raw_config.clone()))
+            .collect();
+
+        // 节点配置未变化时无需清理
+        assert!(
+            collect_ports_affected_by_subscription_refresh(&cfg, REMOTE_SUB, &old_nodes).is_empty()
+        );
+
+        // 修改远程节点端口后，仅引用该节点的已启用端口 8888 需要清理连接
+        if let Some(n) = cfg.nodes.iter_mut().find(|n| n.name == "机场 香港 01") {
+            n.raw_config["port"] = json!(19999);
+        }
+        assert_eq!(
+            collect_ports_affected_by_subscription_refresh(&cfg, REMOTE_SUB, &old_nodes),
+            vec![8888]
+        );
     }
 }

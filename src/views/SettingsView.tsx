@@ -309,7 +309,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vm }) => {
             >
               默认自动绑定活跃物理网卡（如 Mac Wi-Fi 的{' '}
               <code className="font-mono-tabular">en0</code>
-              ），并自动启用走该网卡的加密 DNS 解析节点域名，与本机其他全局 VPN 彻底隔离不套娃。
+              ），并强制走该网卡的加密 DoH 解析节点域名，与本机其他全局 VPN 彻底隔离不套娃；即使切为「跟随系统路由」也会保留内置加密 DoH 兜底。
             </p>
           </div>
 

@@ -1,7 +1,7 @@
 {
   "name": "qrproxy",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "description": "基于 mihomo 内核的跨平台按端口分流代理管理工具",
   "type": "module",
